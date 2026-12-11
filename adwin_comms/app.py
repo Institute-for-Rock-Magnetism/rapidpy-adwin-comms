@@ -36,7 +36,7 @@ from rapidpy_common.adwin_af import (  # noqa: E402
     find_btl_files,
 )
 from rapidpy_common.af_history import run_observed  # noqa: E402
-from rapidpy_common.dense_plot import DensePlot, TimeViewBox, nearest_sample, waveform_curve  # noqa: E402
+from rapidpy_common.dense_plot import DensePlot, WAVEFORM_HINT, nearest_sample, waveform_curve  # noqa: E402
 from rapidpy_common.glass import (  # noqa: E402
     GLASS,
     apply_glass_shadow,
@@ -1681,19 +1681,12 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         title_row.addWidget(self._btn_clear_plot)
         vlay.addLayout(title_row)
 
-        help_lbl = QtWidgets.QLabel(
-            "Scroll to zoom · Left-drag to pan · Right-drag to select · Double-click to fit"
-        )
-        help_lbl.setWordWrap(True)
-        help_lbl.setObjectName("hint")
-        vlay.addWidget(help_lbl)
-
         plot_frame = QtWidgets.QFrame()
         plot_frame.setObjectName("plotContainer")
         plot_frame_lay = QtWidgets.QVBoxLayout(plot_frame)
         plot_frame_lay.setContentsMargins(4, 4, 4, 4)
 
-        self._plot = pg.PlotWidget(viewBox=TimeViewBox())
+        self._plot = pg.PlotWidget()
         self._plot.useOpenGL(False)
         self._plot.setAccessibleName("Loopback signal waveform plot")
         self._plot.setAccessibleDescription(
@@ -1704,12 +1697,9 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._plot.setLabel("left", "Voltage", units="V", color=GLASS.ink)
         self._plot.addLegend(offset=(10, 10), labelTextColor=GLASS.ink,
                              brush=pg.mkBrush(255, 252, 248, 235), pen=pg.mkPen(122, 2, 25, 45))
-        self._plot.getPlotItem().hideButtons()
-        self._plot.scene().sigMouseClicked.connect(self._on_plot_mouse_clicked)
-
         self._curve_dac = waveform_curve(self._plot, pen=pg.mkPen(GLASS.maroon), name="DAC out (V)")
         self._curve_adc = waveform_curve(self._plot, pen=pg.mkPen(GLASS.teal), name="ADC in (V)")
-        self._dense_plot = DensePlot(self._plot, auto_y=True)
+        self._dense_plot = DensePlot(self._plot, reset=self._fit_loopback_plot)
         self._dense_plot.loaded.connect(self._on_plot_loaded)
         self._dense_plot.failed.connect(self._on_plot_failed)
 
@@ -1754,6 +1744,9 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._plot_readout.setText("Hover over the waveform to read time, drive and ADC voltage.")
 
         plot_frame_lay.addWidget(self._plot, 1)
+        help_lbl = QtWidgets.QLabel(WAVEFORM_HINT)
+        help_lbl.setObjectName("hint")
+        plot_frame_lay.addWidget(help_lbl)
         plot_frame_lay.addWidget(self._overview)
         plot_frame_lay.addWidget(self._plot_readout)
         vlay.addWidget(plot_frame, 1)
@@ -2186,11 +2179,9 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         bounds = self._dense_plot.x_bounds()
         if bounds is None:
             return
-        view = self._dense_plot.view
-        view.setLimits(xMin=bounds[0], xMax=bounds[1],
-                       minXRange=min(2 * self._capture.timestep_s, bounds[1] - bounds[0]))
-        self._overview_region.setBounds(bounds)
-        self._overview.setXRange(*bounds, padding=0)
+        overview_bounds = self._dense_plot.x_limits()
+        self._overview_region.setBounds(overview_bounds)
+        self._overview.setXRange(*overview_bounds, padding=0)
         for curve, data in zip(self._overview_curves, self._dense_plot.series.values()):
             curve.setData(*data.visible(*bounds, 800), connect="all" if data.finite else "finite",
                           skipFiniteCheck=data.finite)
@@ -2209,7 +2200,6 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._capture = None
         self._cursor_time = None
         self._dense_plot.clear()
-        self._dense_plot.view.setLimits(xMin=None, xMax=None, minXRange=None)
         self._overview_region.hide()
         for curve in self._overview_curves:
             curve.setData([], [])
@@ -2364,12 +2354,6 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._plot.setYRange(*y_range, padding=0.0)
         self._overview.setXRange(*x_range, padding=0.0)
         self._overview.setYRange(*y_range, padding=0.0)
-
-    def _on_plot_mouse_clicked(self, event) -> None:
-        if not hasattr(self, "_plot") or not event.double():
-            return
-        if self._plot.getViewBox().sceneBoundingRect().contains(event.scenePos()):
-            self._fit_loopback_plot()
 
     # -----------------------------------------------------------------------
     # Console
