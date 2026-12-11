@@ -36,6 +36,7 @@ from rapidpy_common.adwin_af import (  # noqa: E402
     _find_adwin_dll,
     find_btl_files,
 )
+from rapidpy_common.af_history import run_observed  # noqa: E402
 from rapidpy_common.glass import (  # noqa: E402
     GLASS,
     apply_glass_shadow,
@@ -161,6 +162,7 @@ class SineLoopbackWorker(QtCore.QObject):
         dac_chan: int,
         adc_chan: int,
         parent: QtCore.QObject | None = None,
+        *, history_warning=None, firmware_version=None,
     ) -> None:
         super().__init__(parent)
         self._ctrl = ctrl
@@ -171,6 +173,8 @@ class SineLoopbackWorker(QtCore.QObject):
         self._dac_chan = dac_chan
         self._adc_chan = adc_chan
         self._stop = False
+        self._history_warning = history_warning
+        self._firmware_version = firmware_version
 
     def stop(self) -> None:
         self._stop = True
@@ -185,7 +189,9 @@ class SineLoopbackWorker(QtCore.QObject):
                 duration_s=self._duration, dac_chan=self._dac_chan, adc_chan=self._adc_chan,
             )
             with af_diagnostic_operation(self._ctrl, {"action": "sine_loopback", "request": asdict(request)}) as observations:
-                result = self._ctrl.run_dense_loopback(request, should_stop=lambda: self._stop)
+                result = run_observed(self._ctrl, self._ctrl.run_dense_loopback, request, source="adwin_comms",
+                                      operation="sine_loopback", should_stop=lambda: self._stop,
+                                      warning=self._history_warning, firmware_version=self._firmware_version)
                 observations.append({"capture": asdict(result)})
             if self._stop:
                 raise InterruptedError("Loopback stopped; output cleanup verified.")
@@ -555,11 +561,14 @@ class AdwinConnectWorker(QtCore.QThread):
 
 
 class AdwinCommsApp(QtWidgets.QMainWindow):
+    history_warning = QtCore.Signal(str)
+
     def __init__(self) -> None:
         super().__init__()
         self._cfg = _load_config()
         self._ctrl: Optional[AdwinAFController] = None
         self._booted = False
+        self._history_firmware_version = None
         self._worker: Optional[SineLoopbackWorker] = None
         self._worker_thread: Optional[QtCore.QThread] = None
         self._selftest_thread: Optional[QtCore.QThread] = None
@@ -575,6 +584,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._adc_buf: collections.deque = collections.deque(maxlen=_max)
 
         self._build_ui()
+        self.history_warning.connect(self._log)
         self._restore_geometry()
         self._fit_to_screen()
 
@@ -637,6 +647,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         if self._connect_worker is not None:
             self._ctrl = self._connect_worker.ctrl
         self._booted = True
+        self._history_firmware_version = ver
         if ver != 0:
             self._set_boot_status(f"Connected (v{ver})", "ready")
         else:
@@ -1629,7 +1640,8 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._reset_plot_view()
 
         self._worker = SineLoopbackWorker(
-            self._ctrl, freq, amp, dur, io_rate, dac_ch, adc_ch
+            self._ctrl, freq, amp, dur, io_rate, dac_ch, adc_ch,
+            history_warning=self.history_warning.emit, firmware_version=self._history_firmware_version,
         )
         self._worker_thread = QtCore.QThread(self)
         self._worker.moveToThread(self._worker_thread)
@@ -1929,6 +1941,9 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
 # Entry point
 # ---------------------------------------------------------------------------
 def main() -> int:
+    from rapidpy_common.af_history import start_history_writer
+
+    start_history_writer()
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
     apply_window_bounds_guard(app)
     apply_glassmorphism_theme(app)
