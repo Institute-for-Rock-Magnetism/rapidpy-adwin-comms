@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="450" viewBox="0 0 760 450">
+<rect width="760" height="450" rx="10" fill="#FFFFFF"/>
+<text x="30" y="38" font-family="Segoe UI, Arial, sans-serif" font-size="18" font-weight="600" fill="#2C2C2A" text-anchor="start">ADwin-light-16 DAC → ADC self-loopback (37-pin D-sub)</text>
+<polygon points="75,120 685,120 668,225 92,225" fill="#F1EFE8" stroke="#5F5E5A" stroke-width="1.5"/>
+<circle cx="620" cy="150" r="7" fill="#FFFFFF" stroke="#888780" stroke-width="1"/>
+<circle cx="590" cy="150" r="7" fill="#FFFFFF" stroke="#888780" stroke-width="1"/>
+<circle cx="560" cy="150" r="7" fill="#FFFFFF" stroke="#888780" stroke-width="1"/>
+<circle cx="500" cy="150" r="7" fill="#FFFFFF" stroke="#888780" stroke-width="1"/>
+<circle cx="470" cy="150" r="7" fill="#FFFFFF" stroke="#888780" stroke-width="1"/>
+<circle cx="440" cy="150" r="7" fill="#FFFFFF" stroke="#888780" stroke-width="1"/>
+<circle cx="410" cy="150" r="7" fill="#FFFFFF" stroke="#888780" stroke-width="1"/>
+<circle cx="380" cy="150" r="7" fill="#FFFFFF" stroke="#888780" stroke-width="1"/>
+<circle cx="350" cy="150" r="7" fill="#FFFFFF" stroke="#888780" stroke-width="1"/>
+<circle cx="320" cy="150" r="7" fill="#FFFFFF" stroke="#888780" stroke-width="1"/>
+<circle cx="290" cy="150" r="7" fill="#FFFFFF" stroke="#888780" stroke-width="1"/>
+<circle cx="260" cy="150" r="7" fill="#FFFFFF" stroke="#888780" stroke-width="1"/>
+<circle cx="230" cy="150" r="7" fill="#FFFFFF" stroke="#888780" stroke-width="1"/>
+<circle cx="200" cy="150" r="7" fill="#FFFFFF" stroke="#888780" stroke-width="1"/>
+<circle cx="170" cy="150" r="7" fill="#FFFFFF" stroke="#888780" stroke-width="1"/>
+<circle cx="605" cy="195" r="7" fill="#FFFFFF" stroke="#888780" stroke-width="1"/>
+<circle cx="575" cy="195" r="7" fill="#FFFFFF" stroke="#888780" stroke-width="1"/>
+<circle cx="515" cy="195" r="7" fill="#FFFFFF" stroke="#888780" stroke-width="1"/>
+<circle cx="485" cy="195" r="7" fill="#FFFFFF" stroke="#888780" stroke-width="1"/>
+<circle cx="455" cy="195" r="7" fill="#FFFFFF" stroke="#888780" stroke-width="1"/>
+<circle cx="425" cy="195" r="7" fill="#FFFFFF" stroke="#888780" stroke-width="1"/>
+<circle cx="395" cy="195" r="7" fill="#FFFFFF" stroke="#888780" stroke-width="1"/>
+<circle cx="365" cy="195" r="7" fill="#FFFFFF" stroke="#888780" stroke-width="1"/>
+<circle cx="335" cy="195" r="7" fill="#FFFFFF" stroke="#888780" stroke-width="1"/>
+<circle cx="305" cy="195" r="7" fill="#FFFFFF" stroke="#888780" stroke-width="1"/>
+<circle cx="275" cy="195" r="7" fill="#FFFFFF" stroke="#888780" stroke-width="1"/>
+<circle cx="245" cy="195" r="7" fill="#FFFFFF" stroke="#888780" stroke-width="1"/>
+<circle cx="215" cy="195" r="7" fill="#FFFFFF" stroke="#888780" stroke-width="1"/>
+<circle cx="185" cy="195" r="7" fill="#FFFFFF" stroke="#888780" stroke-width="1"/>
+<circle cx="125" cy="195" r="7" fill="#FFFFFF" stroke="#888780" stroke-width="1"/>
+<circle cx="140" cy="150" r="8" fill="#FCEBEB" stroke="#E24B4A" stroke-width="2"/>
+<line x1="135" y1="145" x2="145" y2="155" stroke="#E24B4A" stroke-width="1.5"/>
+<circle cx="110" cy="150" r="8" fill="#FCEBEB" stroke="#E24B4A" stroke-width="2"/>
+<line x1="105" y1="145" x2="115" y2="155" stroke="#E24B4A" stroke-width="1.5"/>
+<circle cx="155" cy="195" r="8" fill="#FCEBEB" stroke="#E24B4A" stroke-width="2"/>
+<line x1="150" y1="190" x2="160" y2="200" stroke="#E24B4A" stroke-width="1.5"/>
+<circle cx="650" cy="150" r="9" fill="#FAECE7" stroke="#D85A30" stroke-width="2.5"/>
+<circle cx="530" cy="150" r="9" fill="#FAECE7" stroke="#D85A30" stroke-width="2.5"/>
+<path d="M650 141 C 650 79, 530 79, 530 141" fill="none" stroke="#D85A30" stroke-width="3.5" stroke-linecap="round"/>
+<circle cx="635" cy="195" r="9" fill="#E1F5EE" stroke="#1D9E75" stroke-width="2.5"/>
+<circle cx="545" cy="195" r="9" fill="#E1F5EE" stroke="#1D9E75" stroke-width="2.5"/>
+<path d="M635 204 C 635 266, 545 266, 545 204" fill="none" stroke="#1D9E75" stroke-width="3.5" stroke-linecap="round"/>
+<text x="696" y="155" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="600" fill="#5F5E5A" text-anchor="start">1</text>
+<text x="690" y="200" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="600" fill="#5F5E5A" text-anchor="start">20</text>
+<text x="64" y="155" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="600" fill="#5F5E5A" text-anchor="end">19</text>
+<text x="80" y="200" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="600" fill="#5F5E5A" text-anchor="end">37</text>
+<text x="590.0" y="80" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="600" fill="#D85A30" text-anchor="middle">Jumper A: pin 1 DAC1 → pin 5 ADC01 (+)</text>
+<text x="590.0" y="285" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="600" fill="#1D9E75" text-anchor="middle">Jumper B: pin 20 AGND DAC → pin 23 ADC01 (−)</text>
+<circle cx="40" cy="317" r="8" fill="#FCEBEB" stroke="#E24B4A" stroke-width="2"/>
+<text x="58" y="322" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="600" fill="#E24B4A" text-anchor="start">Pins 18, 19, 36 are +12 V, +5 V and −12 V supply outputs. Never connect them.</text>
+<text x="30" y="356" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="400" fill="#2C2C2A" text-anchor="start">1. Click Recover Outputs Off, then unplug the station cable from the ADwin's 37-pin socket.</text>
+<text x="30" y="378" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="400" fill="#2C2C2A" text-anchor="start">2. Fit both jumpers (a male DB-37 breakout or a wired plug). ADC inputs are differential: both are needed.</text>
+<text x="30" y="400" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="400" fill="#2C2C2A" text-anchor="start">3. In the tester keep DAC 1 and ADC 1, then Run Self-Test and Sine Loopback (1, 3, 6, 9 V).</text>
+<text x="30" y="422" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="400" fill="#5F5E5A" text-anchor="start">View: looking into the ADwin's female socket, wide row on top. Check the numbers moulded beside the holes.</text>
+</svg>
