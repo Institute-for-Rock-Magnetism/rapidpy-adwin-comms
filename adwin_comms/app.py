@@ -40,6 +40,9 @@ from rapidpy_common.adwin_af import (  # noqa: E402
     find_btl_files,
 )
 from rapidpy_common.af_history import run_observed  # noqa: E402
+from rapidpy_common.af_relay_settings import (  # noqa: E402
+    AXIAL_RELAY_MASK, TRANSVERSE_RELAY_MASK, relay_mask_bits, station_relay_masks,
+)
 from rapidpy_common.dense_plot import DensePlot, WAVEFORM_HINT, nearest_sample, waveform_curve  # noqa: E402
 from rapidpy_common.glass import (  # noqa: E402
     GLASS,
@@ -355,13 +358,22 @@ def append_tester_log(line: str, *, when=None) -> Optional[Path]:
     except OSError:
         return None
 
-_DEFAULT_BIT_LABELS: dict[str, str] = {
+_OLD_DEFAULT_BIT_LABELS: dict[str, str] = {
     "0": "IRM Relay",
     "1": "Trans AF Relay",
     "2": "Axial AF Relay",
     "3": "ARM Polarity",
     "4": "Bit 4",
     "5": "Bit 5",
+}
+
+_DEFAULT_BIT_LABELS: dict[str, str] = {
+    "0": "AF Common",
+    "1": "Axial AF",
+    "2": "Transverse AF",
+    "3": "Bit 3 (unused)",
+    "4": "Bit 4 (unused)",
+    "5": "Bit 5 (unused)",
 }
 
 
@@ -383,6 +395,8 @@ class AdwinCommsConfig:
     bit_labels: dict = field(default_factory=lambda: dict(_DEFAULT_BIT_LABELS))
     window_geometry: str = ""
     amp_connected_max_v: float = DEFAULT_DRIVE_LIMIT_V
+    axial_relay_mask: int = AXIAL_RELAY_MASK
+    trans_relay_mask: int = TRANSVERSE_RELAY_MASK
 
 
 def _load_config() -> AdwinCommsConfig:
@@ -393,6 +407,9 @@ def _load_config() -> AdwinCommsConfig:
         for k, v in raw.items():
             if hasattr(cfg, k):
                 setattr(cfg, k, v)
+        if cfg.bit_labels == _OLD_DEFAULT_BIT_LABELS:
+            cfg.bit_labels = dict(_DEFAULT_BIT_LABELS)
+        cfg.axial_relay_mask, cfg.trans_relay_mask = station_relay_masks(raw)
         cfg.amp_connected_max_v = _validated_drive_limit(cfg.amp_connected_max_v)
         # Migrate the original placeholder sine defaults to values that are
         # visually meaningful on the loopback plot. VB6 assumes IORate/Freq
@@ -627,18 +644,17 @@ class SelfTestWorker(QtCore.QObject):
 
                 # ── Test 4: Digital output set/get round-trip ───────────────────────
                 def t_digout():
-                    # VB6 only uses relay bits 0..5, so keep test patterns within 0x00..0x3F.
-                    initial = self._ctrl.get_digout() & 0x3F
+                    board = self._ctrl.board
+                    board.validate_relay_masks()
                     results = []
                     ok = True
-                    for pattern in (0x2A, 0x15, 0x00):
+                    for pattern in (board.axial_relay_mask, board.trans_relay_mask, 0):
                         self._ctrl.set_digout(pattern)
                         time.sleep(0.02)
-                        got = self._ctrl.get_digout() & 0x3F
+                        got = self._ctrl.get_digout()
                         ok = ok and (got == pattern)
                         results.append(f"set 0x{pattern:02X} got 0x{got:02X}")
-                    self._ctrl.set_digout(initial)
-                    return ok, " | ".join(results) + f" | restored 0x{initial:02X}"
+                    return ok, " | ".join(results)
                 total += 1
                 if self._step("Digout set/get", t_digout):
                     passed += 1
@@ -883,6 +899,7 @@ class AdwinConnectWorker(QtCore.QThread):
                 bin_folder, boot_file = _split_btl_path(self._btl_override or cfg.btl_file, cfg.bin_folder, cfg.boot_file)
                 self.ctrl = AdwinAFController(board=AdwinBoardConfig(
                     board_num=cfg.board_num, bin_folder=bin_folder, boot_file=boot_file,
+                    axial_relay_mask=cfg.axial_relay_mask, trans_relay_mask=cfg.trans_relay_mask,
                 ))
                 self.ctrl.board.process_file = _default_process_file() or self.ctrl.board.process_file
             driver_loaded = True
@@ -1568,7 +1585,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         frame, layout = self._card("Relay Test (Digital Outputs)")
 
         info = QtWidgets.QLabel(
-            "When the board is ready, toggle a relay below.\n"
+            "When the board is ready, select a coil or toggle individual bits.\n"
             "Verify physically by watching the relay box LEDs."
         )
         info.setWordWrap(True)
@@ -1583,7 +1600,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             btn = QtWidgets.QPushButton()
             btn.setCheckable(True)
             btn.setChecked(False)
-            btn.setToolTip(f"Toggle digital output bit {bit}")
+            btn.setToolTip(f"Digital output bit {bit}. Station wiring: {_DEFAULT_BIT_LABELS[str(bit)]}.")
             btn.setMinimumHeight(33)
             btn.setObjectName("relayToggle")
             btn.toggled.connect(lambda checked, b=bit: self._relay_toggled(b, checked))
@@ -1592,6 +1609,20 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             grid.addWidget(btn, bit // 2, bit % 2)
             self._update_relay_button(bit)
         layout.addLayout(grid)
+
+        for coil, title, mask in (
+            ("axial", "Axial AF", self._cfg.axial_relay_mask),
+            ("transverse", "Transverse AF", self._cfg.trans_relay_mask),
+            ("off", "All Relays Off", 0),
+        ):
+            bits = relay_mask_bits(mask) if type(mask) is int and 1 <= mask <= 63 else "invalid"
+            text = title if coil == "off" else f"Select {title} (bits {bits})"
+            button = QtWidgets.QPushButton(text)
+            button.setToolTip("Clear all six digital outputs." if coil == "off" else
+                              f"Select {title} using bits {bits} and clear all other relay bits.")
+            button.clicked.connect(lambda checked=False, selected=coil: self._select_af_relay(selected))
+            self._booted_widgets.append(button)
+            layout.addWidget(button)
 
         self._btn_read_dig = QtWidgets.QPushButton("Read State")
         self._btn_read_dig.setObjectName("compactBtn")
@@ -2224,18 +2255,29 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         mask = 1 << bit
         target = word | mask if checked else word & ~mask
 
+        label = self._cfg.bit_labels.get(str(bit), f"Bit {bit}")
+        self._write_relay_word(target, f"Bit {bit} ({label}) → {'ON' if checked else 'OFF'}  (word=0x{target:02X})")
+
+    def _select_af_relay(self, coil: str) -> None:
+        if not self._booted or self._ctrl is None or self._has_active_work() or self._close_after_cleanup:
+            return
+        board = self._ctrl.board
+        masks = {"axial": board.axial_relay_mask, "transverse": board.trans_relay_mask, "off": 0}
+        target = masks[coil]
+        message = "All relays verified off" if coil == "off" else f"{coil.title()} AF selected (word {target})"
+        self._write_relay_word(target, message)
+
+    def _write_relay_word(self, target: int, message: str) -> None:
+        ctrl = self._ctrl
+
         def write():
-            self._ctrl.set_digout(target)
-            actual = self._ctrl.get_digout()
+            ctrl.set_digout(target)
+            actual = ctrl.get_digout()
             if actual != target:
                 raise AdwinError("Manual relay readback did not match the requested word.")
             return actual
 
-        label = self._cfg.bit_labels.get(str(bit), f"Bit {bit}")
-        self._manual_write(
-            {"action": "digital_output", "word": target}, write,
-            f"Bit {bit} ({label}) → {'ON' if checked else 'OFF'}  (word=0x{target:02X})",
-        )
+        self._manual_write({"action": "digital_output", "word": target}, write, message)
 
     def _set_relay_state(self, word: int) -> None:
         self._digout_state = word
