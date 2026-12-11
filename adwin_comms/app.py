@@ -4,9 +4,12 @@ import csv
 import ctypes
 import json
 import math
+import os
+import re
 import sys
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -53,8 +56,9 @@ from rapidpy_common.ui import (  # noqa: E402
 )
 from rapidpy_common.af_diagnostic_safety import (  # noqa: E402
     af_diagnostic_operation, recover_af_diagnostic, ManualAdwinDiagnostic,
+    recover_af_diagnostic_by_boot,
 )
-from rapidpy_common.hardware_safety import HardwareSafetyError  # noqa: E402
+from rapidpy_common.hardware_safety import HardwareSafetyError, HardwareSafetyStore, default_safety_path  # noqa: E402
 
 
 LOOPBACK_WIRING_TEXT = (
@@ -242,6 +246,25 @@ QWidget#glassBackdrop QTabWidget#diagTabs QTabBar::tab {{
 # ---------------------------------------------------------------------------
 CONFIG_PATH = Path.home() / ".rapidpy_adwin_comms.json"
 
+
+def tester_results_directory(kind: str = "") -> Path:
+    """Fixed folder for the tester's logs and exports: %LOCALAPPDATA%\\RAPID\\adwin_tester."""
+    from rapidpy_common.paths import station_data_directory
+    return station_data_directory("adwin_tester", kind) if kind else station_data_directory("adwin_tester")
+
+
+def append_tester_log(line: str, *, when=None) -> Optional[Path]:
+    """Append one console line to today's log file; never raises (logging must not stop a test)."""
+    from datetime import datetime
+    when = when or datetime.now()
+    try:
+        path = tester_results_directory("logs") / f"adwin_tester_{when:%Y-%m-%d}.log"
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(f"{when:%Y-%m-%d} {line}\n")
+        return path
+    except OSError:
+        return None
+
 _DEFAULT_BIT_LABELS: dict[str, str] = {
     "0": "IRM Relay",
     "1": "Trans AF Relay",
@@ -314,7 +337,10 @@ def _split_btl_path(
         return fallback_folder, fallback_boot
     # Last resort: use auto-detected folder
     auto = _find_adwin_btl_folder()
-    return (auto or ""), fallback_boot
+    default = Path(r"C:\ADwin")
+    if not auto or (not (Path(auto) / fallback_boot).is_file() and (default / fallback_boot).is_file()):
+        auto = str(default)
+    return auto, fallback_boot
 
 
 def _default_process_file() -> str:
@@ -637,9 +663,12 @@ def _probe_adwin_device_numbers(max_device_num: int = 10) -> list[dict[str, obje
         if digout_err_code != 0:
             errors.append(f"Get_Digout: {digout_err_text or f'error {digout_err_code}'}")
 
-        if not errors:
-            status = "Booted" if version_raw != 0 else "Reachable, not booted"
+        if not errors and 0 <= digout_raw <= 63:
+            status = "Booted"
             detail = "No ADwin error reported."
+        elif not errors:
+            status = "Mixed / partial"
+            detail = "Get_Digout returned an unsupported digital output word."
         elif version_err_code == 11 and digout_err_code == 11:
             status = "Unknown device"
             detail = "The device No. is not known."
@@ -667,32 +696,11 @@ def _probe_adwin_device_numbers(max_device_num: int = 10) -> list[dict[str, obje
 # ---------------------------------------------------------------------------
 
 class AdwinConnectWorker(QtCore.QThread):
-    """Attempts DLL load + board connection in a background thread.
-
-    Emits
-    -----
-    log_msg(str)
-        Progress messages for the console.
-    connected(int, str)
-        Board is responding: (test_version_code, btl_path_used).
-        btl_path_used is "" when already booted (no reflash needed).
-    failed(str, list)
-        Could not connect: (human_readable_reason, list_of_suggestions).
-    """
+    """Probe the configured device and, when requested, make its outputs safe."""
 
     log_msg   = QtCore.Signal(str)
     connected = QtCore.Signal(int, str)   # (version, btl_path)
-    failed    = QtCore.Signal(str, list)  # (reason, suggestions)
-
-    # Friendly hardware name hints shown in the error dialog
-    _BTL_HINTS: dict[str, str] = {
-        "adwin9.btl":   "ADwin Pro II  (T9 / T10)",
-        "adwin10.btl":  "ADwin Pro II  (T10)",
-        "adwin11.btl":  "ADwin Pro  /  Gold II  (T11)",
-        "adwin12.btl":  "ADwin Pro II  (T12)",
-        "adwin121.btl": "ADwin Pro II  (T12.1)",
-        "adwins9.btl":  "ADwin Pro II Slot  (S9)",
-    }
+    failed    = QtCore.Signal(str, str)  # (action needed, button label)
 
     def __init__(
         self,
@@ -700,47 +708,146 @@ class AdwinConnectWorker(QtCore.QThread):
         btl_override: str = "",
         force_reboot: bool = False,
         parent: QtCore.QObject | None = None,
+        *,
+        recover_outputs: bool = False,
+        manual: ManualAdwinDiagnostic | None = None,
     ) -> None:
         super().__init__(parent)
         self._cfg = cfg
         self._btl_override = btl_override.strip()
         self._force_reboot = force_reboot
-        # ctrl is built inside run() to keep DLL load on the worker thread
+        self._recover_outputs = recover_outputs
+        self._manual = manual
         self.ctrl: AdwinAFController | None = None
+        self.needs_close_verification = False
+        self.verified_off = False
+        self.recovered_at = ""
 
-    def run(self) -> None:
-        self.log_msg.emit("Loading ADwin driver and probing the configured board...")
+    @staticmethod
+    def _error_code(error):
+        match = re.search(r"\bADwin error (\d+)\b", str(error), re.IGNORECASE)
+        return int(match[1]) if match else None
+
+    def _probe(self, ctrl):
         try:
-            cfg = self._cfg
-            bin_folder, boot_file = _split_btl_path(self._btl_override or cfg.btl_file, cfg.bin_folder, cfg.boot_file)
-            ctrl = AdwinAFController(board=AdwinBoardConfig(board_num=cfg.board_num, bin_folder=bin_folder, boot_file=boot_file))
-            ctrl.board.process_file = _default_process_file() or ctrl.board.process_file
-            self.ctrl = ctrl  # Recovery remains available after a partial boot.
-            if self.isInterruptionRequested():
-                raise InterruptedError("Connection cancelled before output initialization.")
-            if self._force_reboot:
-                with af_diagnostic_operation(ctrl, {"action": "explicit_board_boot", "boot_file": boot_file, "bin_folder": bin_folder}) as observations:
-                    ctrl.boot_board()
-                    if self.isInterruptionRequested():
-                        raise InterruptedError("Connection stopped after boot; verifying outputs off.")
-                    version, word = ctrl.test_version(), ctrl.get_digout()
-                    if not 0 <= word <= 63:
-                        raise AdwinError("Boot returned an unsupported digital output word.")
-                    observations.append({"version": version, "digital_word": word})
-                used_file = str(Path(bin_folder) / boot_file) if bin_folder else boot_file
-            else:
-                # Startup and ordinary Connect are read-only. Firmware is
-                # selected explicitly; never try unrelated BTL files in turn.
+            version = ctrl.test_version()
+        except AdwinError as exc:
+            code = self._error_code(exc)
+            if code == 2 or re.search(r"\bnot (?:been )?booted\b", str(exc), re.I):
+                return None
+            raise
+        self.needs_close_verification = True
+        word = ctrl.get_digout()
+        if not 0 <= word <= 63:
+            raise AdwinError("The board returned an unsupported digital output word.")
+        self.log_msg.emit(f"The board is responding (version {version}, relay word 0x{word:02X}).")
+        return version
+
+    def _boot_and_verify(self, ctrl, store, pending):
+        board = ctrl.board
+        path = str(Path(board.bin_folder) / board.boot_file)
+        if pending:
+            self.log_msg.emit(f"Recovering the unfinished operation. Booting with {path} and then verifying outputs off.")
+            self.needs_close_verification = True
+            record = recover_af_diagnostic_by_boot(ctrl, store=store)
+            version = record.observations[0]["version"]
+        else:
+            plan = {"action": "explicit_board_boot", "boot_file": board.boot_file, "bin_folder": board.bin_folder}
+            with af_diagnostic_operation(ctrl, plan, store=store) as observations:
+                if self.isInterruptionRequested():
+                    raise InterruptedError("Connection cancelled before boot.")
+                self.needs_close_verification = True
+                self.log_msg.emit(f"Booting the configured board with {path}.")
+                ctrl.boot_board()
                 version, word = ctrl.test_version(), ctrl.get_digout()
                 if not 0 <= word <= 63:
-                    raise AdwinError("Probe returned an unsupported digital output word.")
-                used_file = ""
-            self.log_msg.emit(f"Configured board responds: version={version}, digital word=0x{word:02X}.")
+                    raise AdwinError("Boot returned an unsupported digital output word.")
+                observations.append({"version": version, "digital_word": word})
+                self.log_msg.emit("Boot completed. Verifying both DACs are at 0 V and all relays are off.")
+        return version, path
+
+    def run(self) -> None:
+        retry_label = "Recover now"
+        driver_loaded = False
+        try:
+            store = HardwareSafetyStore(default_safety_path())
+            if self._manual is not None:
+                self.ctrl = self._manual.controller
+                self.needs_close_verification = True
+                try:
+                    self._manual.close()
+                    self.log_msg.emit("Released held outputs (verified off)")
+                except Exception as exc:
+                    self.log_msg.emit(f"Held outputs could not be verified. Checking board recovery: {exc}")
+
+            pending = store.pending()
+            if pending is not None and pending["family"] != "af_diagnostic":
+                message = "Recover the unfinished operation in RAPID main, then retry here."
+                self.log_msg.emit(message)
+                self.failed.emit(message, "Retry")
+                return
+
+            cfg = self._cfg
+            self.log_msg.emit(f"Loading the ADwin driver and checking board #{cfg.board_num}.")
+            if self.ctrl is None:
+                bin_folder, boot_file = _split_btl_path(self._btl_override or cfg.btl_file, cfg.bin_folder, cfg.boot_file)
+                self.ctrl = AdwinAFController(board=AdwinBoardConfig(
+                    board_num=cfg.board_num, bin_folder=bin_folder, boot_file=boot_file,
+                ))
+                self.ctrl.board.process_file = _default_process_file() or self.ctrl.board.process_file
+            driver_loaded = True
+            ctrl = self.ctrl
+            version = self._probe(ctrl)
+            if self.isInterruptionRequested():
+                raise InterruptedError("Connection cancelled before board recovery.")
+            used_file = ""
+            if version is None:
+                self.log_msg.emit("The board did not answer the version check. It may need firmware.")
+                if not (self._recover_outputs or self._force_reboot):
+                    raise AdwinError("The board needs firmware. Use Recover Outputs Off to boot and verify it.")
+            if self._force_reboot or version is None:
+                version, used_file = self._boot_and_verify(ctrl, store, pending)
+                self.verified_off = True
+            elif self._recover_outputs or pending:
+                if pending:
+                    self.log_msg.emit("Found an unfinished ADwin diagnostic. Recovering its outputs.")
+                self.log_msg.emit("Stopping board processes, zeroing both DACs and checking that all relays are off.")
+                recover_af_diagnostic(ctrl, store=store)
+                self.verified_off = True
+            if self.verified_off:
+                self.log_msg.emit("Outputs verified off. Board ready.")
+                if pending:
+                    self.recovered_at = datetime.now().strftime("%H:%M")
+                    self.log_msg.emit(f"Recovered unfinished operation at {self.recovered_at}.")
             self.connected.emit(version, used_file)
         except Exception as exc:
-            self.failed.emit(str(exc), ["Check the configured board, cable, driver and firmware path.",
-                                       "Connect probes only; select explicit firmware boot when initialization is required.",
-                                       "If an operation is unfinished, recover its original board/profile before retrying output work."])
+            detail = str(exc)
+            code = self._error_code(exc)
+            if code in (11, 3000):
+                detail = (f"ADwin cannot find board #{self._cfg.board_num} (error {code}). "
+                          "Check USB cable and power, and confirm the board number in ADconfig.")
+                retry_label = "Retry"
+            elif not driver_loaded and isinstance(exc, AdwinError):
+                detail = "Install or repair the ADwin driver, then check USB power and the board number in ADconfig."
+                retry_label = "Retry"
+            self.log_msg.emit(f"[ERROR] {exc}")
+            self.failed.emit(detail, retry_label)
+
+
+class AdwinOutputWorker(QtCore.QThread):
+    """Run a manual write or output verification without blocking the window."""
+
+    def __init__(self, action, parent, *, on_success=None):
+        super().__init__(parent)
+        self._action = action
+        self.on_success = on_success
+        self.error = None
+
+    def run(self):
+        try:
+            self._action()
+        except Exception as exc:
+            self.error = str(exc) or type(exc).__name__
 
 
 class AdwinCommsApp(QtWidgets.QMainWindow):
@@ -750,14 +857,26 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         super().__init__()
         self._cfg = _load_config()
         self._ctrl: Optional[AdwinAFController] = None
+        self._connect_worker: AdwinConnectWorker | None = None
+        self._close_controller: AdwinAFController | None = None
+        self._close_worker: AdwinOutputWorker | None = None
+        self._close_timer = QtCore.QTimer(self)
+        self._close_timer.setSingleShot(True)
+        self._close_timer.setInterval(5000)
+        self._close_timer.timeout.connect(self._on_close_timeout)
         self._booted = False
         self._history_firmware_version = None
         self._worker: Optional[SineLoopbackWorker] = None
         self._worker_thread: Optional[QtCore.QThread] = None
         self._selftest_thread: Optional[QtCore.QThread] = None
         self._selftest_worker: Optional[SelfTestWorker] = None
-        self._manual_diagnostic = None
+        self._output_worker: AdwinOutputWorker | None = None
+        self._manual_diagnostic: ManualAdwinDiagnostic | None = None
+        self._manual_dac_voltages: dict[int, float] = {}
         self._close_after_cleanup = False
+        self._close_verified = False
+        self._close_anyway = False
+        self._close_prompt_open = False
         self._digout_state: int = 0  # tracked locally
 
         self._capture: AdwinDenseCaptureResult | None = None
@@ -773,168 +892,173 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
     # -----------------------------------------------------------------------
     # Connection helpers
     # -----------------------------------------------------------------------
-    _connect_worker: "AdwinConnectWorker | None" = None
-
     def _try_init_dll(self) -> None:
-        """Auto-connect at startup in a background thread — never blocks the UI."""
-        self._set_boot_status("Connecting\u2026", "active")
-        self._log("Auto-connecting to ADwin board\u2026")
-        self._start_connect_worker(force_reboot=False, startup=True)
+        """Probe and verify the station automatically in a background thread."""
+        self._start_connect_worker(recover_outputs=True, startup=True)
 
     def _start_connect_worker(
         self,
         force_reboot: bool = False,
+        *,
+        recover_outputs: bool = False,
         startup: bool = False,
     ) -> None:
-        """Spin up an AdwinConnectWorker; wire its signals and start it."""
-        # Cancel any still-running worker (guard against deleted C++ object)
-        if self._connect_worker is not None:
-            try:
-                if self._connect_worker.isRunning():
-                    self._log("A connection probe is already running.")
-                    return
-            except RuntimeError:
-                pass  # C++ object already deleted — nothing to stop
-            self._connect_worker = None
-
-        btl_override = "" if startup else self._edit_btl.text().strip()
+        if self._connect_worker is not None or self._has_active_work() or self._close_after_cleanup:
+            self._log("Wait for the active diagnostic to finish before checking the board.")
+            return
+        manual = self._manual_diagnostic if self._outputs_owned() else None
+        cfg = replace(self._cfg) if startup else replace(
+            self._cfg, board_num=self._spin_board.value(), btl_file=self._edit_btl.text().strip(),
+        )
+        self._set_boot_status("Checking ADwin board…", "active")
+        self._btn_board_retry.hide()
         worker = AdwinConnectWorker(
-            cfg=self._cfg,
-            btl_override=btl_override,
+            cfg=cfg,
             force_reboot=force_reboot,
             parent=self,
+            recover_outputs=recover_outputs,
+            manual=manual,
         )
         worker.log_msg.connect(self._log)
         worker.connected.connect(self._on_connected)
-        worker.failed.connect(
-            lambda reason, tips: self._on_connect_failed(reason, tips, startup=startup)
-        )
+        worker.failed.connect(self._on_connect_failed)
         worker.finished.connect(self._on_connect_settled)
-        # NOTE: do NOT connect finished→deleteLater; parent=self keeps Qt ownership
-        # safe, and deleteLater would invalidate the Python reference before we
-        # access worker.ctrl in _on_connected.
         self._connect_worker = worker
         worker.start()
+        self._update_hw_enabled()
 
+    @QtCore.Slot(int, str)
     def _on_connected(self, ver: int, btl_path: str) -> None:
-        """Slot \u2014 called from worker when board is live."""
-        if self._connect_worker is not None:
-            self._ctrl = self._connect_worker.ctrl
+        worker = self._connect_worker
+        self._ctrl = self._close_controller = worker.ctrl
         self._booted = True
         self._history_firmware_version = ver
-        if ver != 0:
-            self._set_boot_status(f"Connected (v{ver})", "ready")
+        if worker.verified_off:
+            self._show_outputs_off(worker.recovered_at)
         else:
-            self._set_boot_status("Connected (I/O ready)", "ready")
+            self._set_boot_status("Board ready", "ready")
         if btl_path:
             self._edit_btl.setText(btl_path)
-            self._cfg.btl_file = btl_path
+            self._sync_cfg()
             _save_config(self._cfg)
         self._update_hw_enabled()
 
-    def _on_connect_failed(
-        self, reason: str, suggestions: list, *, startup: bool
-    ) -> None:
-        """Slot \u2014 called from worker when all connection attempts failed."""
-        self._ctrl = self._connect_worker.ctrl if self._connect_worker is not None else None
+    @QtCore.Slot(str, str)
+    def _on_connect_failed(self, reason: str, action: str) -> None:
+        worker = self._connect_worker
+        self._ctrl = worker.ctrl
+        if worker.needs_close_verification:
+            self._close_controller = worker.ctrl
+        self._show_recovery_needed(reason.splitlines()[0], action)
+
+    def _show_recovery_needed(self, reason: str, action: str = "Recover now") -> None:
         self._booted = False
-        self._set_boot_status("Not connected", "error")
-        first_line = reason.splitlines()[0] if reason else "Unknown error"
-        self._log(f"[ERROR] {first_line}")
+        self._set_boot_status(f"Action needed: {reason}", "error")
+        self._btn_board_retry.setText(action)
+        self._btn_board_retry.show()
         self._update_hw_enabled()
-        if "not found" in reason.lower() and ("dll" in reason.lower() or "adwin" in reason.lower()):
-            title = "ADwin Driver Not Installed"
-        elif "device manager" in reason.lower() or "usb" in reason.lower():
-            title = "ADwin Board Not Detected on USB"
-        elif "boot" in reason.lower():
-            title = "ADwin Firmware Boot Failed"
-        else:
-            title = "ADwin Connection Failed"
-        if not self._close_after_cleanup:
-            self._show_adwin_error_dialog(title, reason, suggestions)
 
     def _set_boot_status(self, text: str, level: str) -> None:
         set_status_chip(self._lbl_boot_status, text, level)
-        self.header.set_status(f"ADwin {text}", level)
+        header = "Action needed" if level == "error" else text.split(" · ", 1)[0]
+        self.header.set_status(f"ADwin {header}", level)
 
+    @QtCore.Slot()
     def _on_connect_settled(self):
-        self._set_manual_binding_controls()
-        if self._close_after_cleanup:
-            QtCore.QTimer.singleShot(0, self.close)
-
-    def _show_adwin_error_dialog(
-        self,
-        title: str,
-        detail: str,
-        suggestions: list,
-    ) -> None:
-        """Modal error dialog with structured fix instructions."""
-        dlg = QtWidgets.QDialog(self)
-        dlg.setObjectName("glassDialog")
-        dlg.setWindowTitle(f"ADwin  \u2014  {title}")
-        dlg.setMinimumWidth(540)
-        dlg.setMaximumWidth(720)
-        vl = QtWidgets.QVBoxLayout(dlg)
-        vl.setSpacing(10)
-        vl.setContentsMargins(18, 16, 18, 16)
-
-        banner = QtWidgets.QLabel(f"\u26a0\u2009\u2009{title}")
-        banner.setStyleSheet(
-            "font-weight: bold; font-size: 14px; color: #b91c1c; padding-bottom: 4px;"
-        )
-        vl.addWidget(banner)
-
-        if detail:
-            detail_box = QtWidgets.QPlainTextEdit(detail)
-            detail_box.setReadOnly(True)
-            detail_box.setMaximumHeight(130)
-            detail_box.setStyleSheet(
-                "font-family: Consolas, monospace; font-size: 11px;"
-                "background: #f8f4f4; border: 1px solid #e0c8c8; border-radius: 6px;"
-            )
-            vl.addWidget(detail_box)
-
-        if suggestions:
-            vl.addWidget(QtWidgets.QLabel("<b>How to fix:</b>"))
-            for i, s in enumerate(suggestions, 1):
-                lbl = QtWidgets.QLabel(f"  {i}.\u2002{s}")
-                lbl.setWordWrap(True)
-                lbl.setTextInteractionFlags(
-                    QtCore.Qt.TextInteractionFlag.TextSelectableByMouse
-                )
-                vl.addWidget(lbl)
-
-        vl.addSpacing(6)
-        btns = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Ok)
-        btns.accepted.connect(dlg.accept)
-        vl.addWidget(btns)
-        dlg.exec()
+        self._connect_worker.deleteLater()
+        self._connect_worker = None
+        if not self._outputs_owned():
+            self._manual_diagnostic = None
+        self._update_hw_enabled()
+        self._continue_close()
 
     def _outputs_owned(self) -> bool:
         return self._manual_diagnostic is not None and self._manual_diagnostic.active
 
+    def _work_threads(self):
+        return (self._worker_thread, self._selftest_thread, self._connect_worker,
+                self._close_worker, self._output_worker)
+
     def _has_active_work(self) -> bool:
-        return any(thread is not None and thread.isRunning() for thread in
-                   (self._worker_thread, self._selftest_thread, self._connect_worker))
+        return any(thread is not None for thread in self._work_threads())
 
     def _set_manual_binding_controls(self) -> None:
-        available = not self._outputs_owned() and not self._has_active_work() and not self._close_after_cleanup
-        for widget in (self._spin_board, self._edit_btl, self._chk_force_reboot, self._btn_boot):
-            widget.setEnabled(available)
-        self._btn_recover_outputs.setEnabled(self._ctrl is not None and not self._has_active_work())
+        available = not self._has_active_work() and not self._close_after_cleanup
+        for widget in (self._spin_board, self._edit_btl, self._btn_browse_btl, self._chk_force_reboot, self._btn_boot):
+            widget.setEnabled(available and not self._outputs_owned())
+        self._btn_recover_outputs.setEnabled(available)
+        self._btn_board_retry.setEnabled(available)
+        self._btn_diag_scan.setEnabled(available)
+        self._update_device_diag_buttons()
 
-    def _manual_write(self, request, action):
+    def _prepare_output_operation(self, start_diagnostic) -> None:
         if self._has_active_work() or self._close_after_cleanup:
-            raise HardwareSafetyError("Wait for the active diagnostic to settle before changing outputs.")
+            self._log("Wait for the active diagnostic to finish before starting another output operation.")
+            return
         if not self._outputs_owned():
-            self._manual_diagnostic = ManualAdwinDiagnostic(self._ctrl)
-        try:
-            return self._manual_diagnostic.write(request, action)
-        finally:
-            self._set_manual_binding_controls()
+            start_diagnostic()
+            return
+
+        def released():
+            self._show_outputs_off()
+            self._log("Released held outputs (verified off)")
+            if not self._close_after_cleanup:
+                start_diagnostic()
+
+        self._start_output_worker(self._manual_diagnostic.close, released, "Releasing held outputs…")
+
+    def _start_output_worker(self, action, on_success, status):
+        self._set_boot_status(status, "active")
+        worker = AdwinOutputWorker(action, self, on_success=on_success)
+        worker.finished.connect(self._on_output_settled)
+        self._output_worker = worker
+        self._update_hw_enabled()
+        worker.start()
+
+    @QtCore.Slot()
+    def _on_output_settled(self):
+        worker = self._output_worker
+        self._output_worker = None
+        worker.deleteLater()
+        if not self._outputs_owned():
+            self._manual_diagnostic = None
+        if worker.error is None:
+            worker.on_success()
+        else:
+            self._set_relay_state(self._digout_state)
+            self._log(f"[ERROR] {worker.error}")
+            self._show_recovery_needed("The output operation failed. Recover the board before using outputs.")
+        self._update_hw_enabled()
+        self._continue_close()
+
+    def _manual_write(self, request, action, message):
+        manual = self._manual_diagnostic if self._outputs_owned() else None
+        word = request.get("word", self._digout_state if manual else 0)
+        voltages = self._manual_dac_voltages.copy() if manual else {}
+        if "channel" in request:
+            voltages[request["channel"]] = request["voltage"]
+        all_off = word == 0 and not any(voltages.values())
+
+        if all_off:
+            task = manual.close if manual else lambda: recover_af_diagnostic(self._ctrl)
+        else:
+            if manual is None:
+                manual = self._manual_diagnostic = ManualAdwinDiagnostic(self._ctrl)
+            task = lambda: manual.write(request, action)
+
+        def written():
+            if all_off:
+                self._show_outputs_off()
+            else:
+                self._manual_dac_voltages = voltages
+                self._set_relay_state(word)
+                self._set_boot_status("Board ready · Manual outputs held", "warning")
+            self._log(message)
+
+        self._start_output_worker(task, written, "Verifying outputs off…" if all_off else "Writing manual output…")
 
     def _update_hw_enabled(self) -> None:
-        enabled = self._ctrl is not None
+        enabled = self._ctrl is not None and not self._has_active_work() and not self._close_after_cleanup
         booted = enabled and self._booted
         for w in self._hw_widgets:
             w.setEnabled(enabled)
@@ -1129,13 +1253,12 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._btn_recover_outputs = QtWidgets.QPushButton("Recover Outputs Off")
         self._btn_recover_outputs.setObjectName("safetyRecover")
         self._btn_recover_outputs.setToolTip(
-            "Stop ADwin processes, zero both DAC outputs, clear all relays, and release manual output ownership."
+            "Verify both DACs and all relays are off. Boot the configured firmware if the board needs it."
         )
         self._btn_recover_outputs.setAccessibleName(
             "Recover ADwin outputs off, zero DACs and clear relays"
         )
         self._btn_recover_outputs.clicked.connect(self._all_relays_off)
-        self._booted_widgets.append(self._btn_recover_outputs)
         lay.addWidget(self._btn_recover_outputs)
 
         return strip
@@ -1186,12 +1309,9 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         layout.addLayout(row_b)
 
         # BTL file — single path that identifies both the folder and the firmware file
-        auto_folder = _find_adwin_btl_folder()
-        default_btl = str(Path(auto_folder) / "ADwin9.btl") if auto_folder else ""
-        stored = self._cfg.btl_file or (
-            str(Path(self._cfg.bin_folder) / self._cfg.boot_file)
-            if self._cfg.bin_folder else default_btl
-        )
+        folder, filename = _split_btl_path("", self._cfg.bin_folder, self._cfg.boot_file)
+        default_btl = str(Path(folder) / filename)
+        stored = self._cfg.btl_file or default_btl
         lbl_btl = QtWidgets.QLabel("BTL firmware file:")
         lbl_btl.setObjectName("fieldLabel")
         layout.addWidget(lbl_btl)
@@ -1199,9 +1319,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         row_btl.setSpacing(6)
         self._edit_btl = QtWidgets.QLineEdit(stored)
         self._edit_btl.setMinimumWidth(110)
-        self._edit_btl.setPlaceholderText(
-            default_btl if default_btl else "e.g. C:\\ADwin\\BTL\\ADwin9.btl"
-        )
+        self._edit_btl.setPlaceholderText(default_btl)
         self._edit_btl.setToolTip(
             "Full path to the ADwin firmware boot file (.btl).\n"
             "Typically C:\\ADwin\\BTL\\ADwin9.btl"
@@ -1219,7 +1337,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._chk_force_reboot = QtWidgets.QCheckBox("Force reboot (reflash firmware)")
         self._chk_force_reboot.setToolTip(
             "Always call ADboot even if the board is already running.\n"
-            "Only needed after a firmware upgrade or a hardware reset."
+            "Use this to reload firmware on a board that already responds."
         )
         self._chk_force_reboot.setAccessibleName("Force reboot and reflash ADwin firmware")
         layout.addWidget(self._chk_force_reboot)
@@ -1230,8 +1348,8 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._btn_boot = QtWidgets.QPushButton("Connect / Boot")
         self._btn_boot.setObjectName("accent")
         self._btn_boot.setToolTip(
-            "Probe the configured board without changing outputs.\n"
-            "Select Force reboot to explicitly boot the configured firmware and verify outputs off."
+            "Check the configured board and recover any unfinished tester operation if the board responds.\n"
+            "Select Force reboot to reload the configured firmware and verify outputs off."
         )
         self._btn_boot.setAccessibleName("Connect or boot ADwin board")
         self._btn_boot.clicked.connect(self._boot_board)
@@ -1251,11 +1369,16 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
 
         # Connection status chip
         self._lbl_boot_status = QtWidgets.QLabel()
+        self._lbl_boot_status.setWordWrap(True)
         self._lbl_boot_status.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed
         )
         set_status_chip(self._lbl_boot_status, "Not connected")
         layout.addWidget(self._lbl_boot_status)
+        self._btn_board_retry = QtWidgets.QPushButton("Retry")
+        self._btn_board_retry.clicked.connect(self._all_relays_off)
+        self._btn_board_retry.hide()
+        layout.addWidget(self._btn_board_retry)
         layout.addStretch(1)
 
         return frame
@@ -1265,7 +1388,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         frame, layout = self._card("Relay Test (Digital Outputs)")
 
         info = QtWidgets.QLabel(
-            "Boot the board, then toggle relays below.\n"
+            "When the board is ready, toggle a relay below.\n"
             "Verify physically by watching the relay box LEDs."
         )
         info.setWordWrap(True)
@@ -1601,7 +1724,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._console.setAccessibleName("ADwin activity console log")
         console_lay.addWidget(self._console, 1)
         console_footer = QtWidgets.QHBoxLayout()
-        console_hint = QtWidgets.QLabel("Timestamped driver, relay, DAC/ADC, and capture events.")
+        console_hint = QtWidgets.QLabel("Timestamped driver, relay, DAC/ADC, and capture events; saved daily under RAPID\\adwin_tester\\logs.")
         console_hint.setObjectName("hint")
         console_footer.addWidget(console_hint, 1)
         self._btn_clear_console = QtWidgets.QPushButton("Clear Console")
@@ -1609,6 +1732,13 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._btn_clear_console.setAccessibleName("Clear console log")
         self._btn_clear_console.clicked.connect(self._console.clear)
         console_footer.addWidget(self._btn_clear_console)
+        self._btn_open_results = QtWidgets.QPushButton("Open Results Folder")
+        self._btn_open_results.setObjectName("compactBtn")
+        self._btn_open_results.setAccessibleName("Open the tester's log and export folder")
+        self._btn_open_results.setToolTip(f"Logs and exports are kept in {tester_results_directory()}")
+        self._btn_open_results.clicked.connect(
+            lambda: QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(tester_results_directory()))))
+        console_footer.addWidget(self._btn_open_results)
         console_lay.addLayout(console_footer)
         self._diag_tabs.addTab(console_tab, "Console Log")
 
@@ -1773,9 +1903,15 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             self._edit_btl.setText(path)
 
     def _update_device_diag_buttons(self) -> None:
-        self._btn_diag_apply.setEnabled(self._tbl_diag.currentRow() >= 0)
+        self._btn_diag_apply.setEnabled(
+            self._tbl_diag.currentRow() >= 0 and not self._outputs_owned()
+            and not self._has_active_work() and not self._close_after_cleanup
+        )
 
     def _scan_device_numbers(self) -> None:
+        if self._has_active_work() or self._close_after_cleanup:
+            self._log("Wait for the active diagnostic to finish before scanning device numbers.")
+            return
         self._log("Scanning ADwin device numbers 1..10…")
         self._btn_diag_scan.setEnabled(False)
         self._btn_diag_apply.setEnabled(False)
@@ -1880,126 +2016,87 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
     # -----------------------------------------------------------------------
     # Board operations
     # -----------------------------------------------------------------------
-    def _apply_board_cfg(self) -> None:
-        if self._outputs_owned() or self._has_active_work():
-            self._log("Recover manual outputs or wait for the active operation before changing board settings.")
-            return False
-        if self._ctrl is None:
-            return True
-        self._ctrl.board.board_num = self._spin_board.value()
-        btl = self._edit_btl.text().strip()
-        bin_folder, boot_file = _split_btl_path(btl, "", "ADwin9.btl")
-        self._ctrl.board.bin_folder = bin_folder
-        self._ctrl.board.boot_file = boot_file
-        return True
-
     def _boot_board(self) -> None:
-        """Connect / Boot button handler — launches background worker."""
-        if not self._apply_board_cfg():
+        if self._outputs_owned():
+            self._log("Use Recover Outputs Off before changing board settings.")
             return
-        force = self._chk_force_reboot.isChecked()
-        self._set_boot_status("Connecting…", "active")
-        self._log(f"{'Force-rebooting' if force else 'Connecting to'} ADwin board…")
-        self._start_connect_worker(force_reboot=force, startup=False)
+        self._start_connect_worker(force_reboot=self._chk_force_reboot.isChecked())
 
     # -----------------------------------------------------------------------
     # Relay operations
     # -----------------------------------------------------------------------
     def _relay_toggled(self, bit: int, checked: bool) -> None:
-        if not self._booted or self._ctrl is None:
+        self._set_relay_state(self._digout_state)
+        if not self._booted or self._ctrl is None or self._has_active_work() or self._close_after_cleanup:
             return
-        prev_state = self._digout_state
-        if checked:
-            self._digout_state |= (1 << bit)
-        else:
-            self._digout_state &= ~(1 << bit)
-        self._digout_state &= 0x3F
-        try:
-            target = self._digout_state
-            def write():
-                self._ctrl.set_digout(target)
-                actual = self._ctrl.get_digout()
-                if actual != target:
-                    raise AdwinError("Manual relay readback did not match the requested word.")
-                return actual
-            self._manual_write({"action": "digital_output", "word": target}, write)
-            self._lbl_digout.setText(f"Digout: 0x{self._digout_state:02X}")
-            label = self._cfg.bit_labels.get(str(bit), f"Bit {bit}")
-            self._log(f"Bit {bit} ({label}) → {'ON' if checked else 'OFF'}  (word=0x{self._digout_state:02X})")
-            self._refresh_relay_buttons()
-        except Exception as exc:
-            self._digout_state = prev_state
-            btn = self._relay_btns[bit]
-            btn.blockSignals(True)
-            btn.setChecked(bool(prev_state & (1 << bit)))
-            btn.blockSignals(False)
-            self._refresh_relay_buttons()
-            self._log(f"[ERROR] {exc}")
+        word = self._digout_state if self._outputs_owned() else 0
+        mask = 1 << bit
+        target = word | mask if checked else word & ~mask
+
+        def write():
+            self._ctrl.set_digout(target)
+            actual = self._ctrl.get_digout()
+            if actual != target:
+                raise AdwinError("Manual relay readback did not match the requested word.")
+            return actual
+
+        label = self._cfg.bit_labels.get(str(bit), f"Bit {bit}")
+        self._manual_write(
+            {"action": "digital_output", "word": target}, write,
+            f"Bit {bit} ({label}) → {'ON' if checked else 'OFF'}  (word=0x{target:02X})",
+        )
+
+    def _set_relay_state(self, word: int) -> None:
+        self._digout_state = word
+        self._lbl_digout.setText(f"Digout: 0x{word:02X}")
+        for bit, btn in enumerate(self._relay_btns):
+            with QtCore.QSignalBlocker(btn):
+                btn.setChecked(bool(word & (1 << bit)))
+        self._refresh_relay_buttons()
+
+    def _show_outputs_off(self, recovered_at: str = "") -> None:
+        self._manual_dac_voltages.clear()
+        self._set_relay_state(0)
+        status = "Board ready · Outputs verified off"
+        if recovered_at:
+            status += f" · Recovered unfinished operation at {recovered_at}"
+        self._set_boot_status(status, "ready")
+        self._btn_board_retry.hide()
 
     def _read_digout(self) -> None:
-        if self._ctrl is None:
+        if self._ctrl is None or self._has_active_work():
             return
         try:
             raw_val = self._ctrl.get_digout()
             val = raw_val & 0x3F
-            self._digout_state = val
-            self._lbl_digout.setText(f"Digout: 0x{val:02X}")
+            self._set_relay_state(val)
             if raw_val != val:
                 self._log(
                     f"Read digout → raw 0x{raw_val:02X}; using relay bits 0..5 only → 0x{val:02X}"
                 )
             else:
                 self._log(f"Read digout → 0x{val:02X} (binary: {val:08b})")
-            # Sync toggle buttons without re-triggering hardware writes
-            for bit, btn in enumerate(self._relay_btns):
-                btn.blockSignals(True)
-                btn.setChecked(bool(val & (1 << bit)))
-                btn.blockSignals(False)
-            self._refresh_relay_buttons()
         except AdwinError as exc:
             self._log(f"[ERROR] {exc}")
 
     def _all_relays_off(self) -> None:
-        if self._ctrl is None:
-            return
-        if self._has_active_work():
-            self._log("Stop the active diagnostic and wait for cleanup before recovering outputs.")
-            return
-        try:
-            if self._outputs_owned():
-                self._manual_diagnostic.close()
-                self._manual_diagnostic = None
-            else:
-                recover_af_diagnostic(self._ctrl)
-            self._digout_state = 0
-            self._lbl_digout.setText("Digout: 0x00")
-            for btn in self._relay_btns:
-                btn.blockSignals(True)
-                btn.setChecked(False)
-                btn.blockSignals(False)
-            self._refresh_relay_buttons()
-            self._log("Processes stopped, both DAC outputs zeroed and relay clear verified.")
-        except Exception as exc:
-            self._log(f"[ERROR] {exc}")
-        finally:
-            self._set_manual_binding_controls()
+        self._start_connect_worker(recover_outputs=True)
 
     # -----------------------------------------------------------------------
     # Direct DAC / ADC
     # -----------------------------------------------------------------------
     def _write_dac(self) -> None:
-        if self._ctrl is None or not self._booted:
+        if self._ctrl is None or not self._booted or self._has_active_work() or self._close_after_cleanup:
             return
         ch = self._spin_dac_direct.value()
         v = self._spin_dac_v.value()
-        try:
-            self._manual_write({"action": "dac_output", "channel": ch, "voltage": v}, lambda: self._ctrl.set_dac(ch, v))
-            self._log(f"DAC ch{ch} → {v:+.3f} V")
-        except Exception as exc:
-            self._log(f"[ERROR] {exc}")
+        self._manual_write(
+            {"action": "dac_output", "channel": ch, "voltage": v},
+            lambda: self._ctrl.set_dac(ch, v), f"DAC ch{ch} → {v:+.3f} V",
+        )
 
     def _read_adc(self) -> None:
-        if self._ctrl is None:
+        if self._ctrl is None or self._has_active_work():
             return
         ch = self._spin_adc_direct.value()
         try:
@@ -2019,9 +2116,6 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
     def _run_sig(self) -> None:
         if self._ctrl is None or not self._booted:
             return
-        if self._has_active_work() or self._outputs_owned() or self._close_after_cleanup:
-            self._log("Reset held outputs and wait for the active diagnostic before starting capture.")
-            return
 
         freq = self._spin_freq.value()
         amp = self._spin_amp.value()
@@ -2029,12 +2123,17 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         io_rate = self._spin_iorate.value()
         dac_ch = self._spin_dac_sig.value()
         adc_ch = self._spin_adc_sig.value()
-        points_per_cycle = io_rate / max(freq, 0.1)
         process_file = _default_process_file()
         if not process_file:
             self._lbl_sig_status.setText("Process file missing.")
             self._log("[ERROR] Dense ADwin process file not found: VB6/ADwin/sineout.T91")
             return
+        self._prepare_output_operation(
+            lambda: self._start_sine_loopback(freq, amp, dur, io_rate, dac_ch, adc_ch, process_file)
+        )
+
+    def _start_sine_loopback(self, freq, amp, dur, io_rate, dac_ch, adc_ch, process_file) -> None:
+        points_per_cycle = io_rate / max(freq, 0.1)
         self._ctrl.board.process_file = process_file
 
         # Clear old data
@@ -2068,7 +2167,8 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             f"DAC→ch{dac_ch} ADC←ch{adc_ch} ({points_per_cycle:.1f} samples/cycle)"
         )
         self._worker_thread.start()
-        self._set_manual_binding_controls()
+        self._set_boot_status("Sine loopback running…", "active")
+        self._update_hw_enabled()
 
     def _stop_sig(self) -> None:
         if self._worker is not None:
@@ -2097,11 +2197,24 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
     def _on_sig_finished(self) -> None:
         self._lbl_sig_status.setText("Done.")
         self._log("Dense ADwin capture finished.")
+        self._show_outputs_off()
 
     @QtCore.Slot(str)
     def _on_sig_failed(self, msg: str) -> None:
         self._lbl_sig_status.setText("Error.")
         self._log(f"[ERROR] Dense ADwin capture: {msg}")
+        self._show_diagnostic_failure()
+
+    def _show_diagnostic_failure(self) -> None:
+        try:
+            pending = HardwareSafetyStore(default_safety_path()).pending()
+        except HardwareSafetyError as exc:
+            self._show_recovery_needed(str(exc))
+            return
+        if pending is None:
+            self._set_boot_status("Board ready", "ready")
+        else:
+            self._show_recovery_needed("Output verification is pending. Recover the board before using outputs.")
 
     def _cleanup_worker(self) -> None:
         if self._worker_thread is not None and self._worker_thread.isRunning():
@@ -2110,11 +2223,9 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             self._worker_thread.deleteLater()
         self._worker_thread = None
         self._worker = None
-        self._btn_run_sig.setEnabled(self._booted and self._ctrl is not None)
         self._btn_stop_sig.setEnabled(False)
-        self._set_manual_binding_controls()
-        if self._close_after_cleanup:
-            QtCore.QTimer.singleShot(0, self.close)
+        self._update_hw_enabled()
+        self._continue_close()
 
     # -----------------------------------------------------------------------
     # Self-test
@@ -2123,13 +2234,12 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         if self._ctrl is None or not self._booted:
             self._log("[SELFTEST] Board must be booted before running self-test.")
             return
-        if self._has_active_work() or self._outputs_owned() or self._close_after_cleanup:
-            self._log("[SELFTEST] Reset held outputs and wait for the active diagnostic.")
-            return
 
         dac_ch = self._spin_dac_direct.value()
         adc_ch = self._spin_adc_direct.value()
+        self._prepare_output_operation(lambda: self._start_selftest(dac_ch, adc_ch))
 
+    def _start_selftest(self, dac_ch: int, adc_ch: int) -> None:
         self._selftest_list.clear()
         set_status_chip(self._lbl_selftest_summary, "Self-test running…", "active")
         self._btn_selftest.setEnabled(False)
@@ -2146,11 +2256,13 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._selftest_worker.settled.connect(self._selftest_thread.quit)
         self._selftest_thread.finished.connect(self._cleanup_selftest)
         self._selftest_thread.start()
-        self._set_manual_binding_controls()
+        self._set_boot_status("Self-test running…", "active")
+        self._update_hw_enabled()
 
     @QtCore.Slot(str, bool)
     def _on_selftest_step(self, text: str, passed: bool) -> None:
         item = QtWidgets.QListWidgetItem(text)
+        append_tester_log(f"[SELFTEST] {'PASS' if passed else 'FAIL'}  {text}")
         color = QtGui.QColor("#15803D") if passed else QtGui.QColor("#B91C1C")
         item.setForeground(color)
         self._selftest_list.addItem(item)
@@ -2159,6 +2271,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
     def _on_selftest_failed(self, message: str) -> None:
         set_status_chip(self._lbl_selftest_summary, "Self-test stopped or failed; cleanup checked.", "warning")
         self._log(f"[SELFTEST] {message}")
+        self._show_diagnostic_failure()
 
     def _cleanup_selftest(self) -> None:
         if self._selftest_thread is not None and self._selftest_thread.isRunning():
@@ -2167,13 +2280,12 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             self._selftest_thread.deleteLater()
         self._selftest_thread = None
         self._selftest_worker = None
-        self._btn_selftest.setEnabled(self._booted and self._ctrl is not None)
-        self._set_manual_binding_controls()
-        if self._close_after_cleanup:
-            QtCore.QTimer.singleShot(0, self.close)
+        self._update_hw_enabled()
+        self._continue_close()
 
     @QtCore.Slot(int, int)
     def _on_selftest_done(self, passed: int, total: int) -> None:
+        self._show_outputs_off()
         set_status_chip(
             self._lbl_selftest_summary,
             f"Self-test complete: {passed}/{total} passed.",
@@ -2308,7 +2420,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             self._log("[WARNING] The waveform is not ready to save.")
             return
 
-        default_path = str(Path.home() / f"{self._capture_basename()}.png")
+        default_path = str(tester_results_directory("exports") / f"{self._capture_basename()}.png")
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
             self,
             "Save loopback plot",
@@ -2331,7 +2443,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             self._log("[WARNING] No loopback capture is loaded; run a test before saving CSV data.")
             return
 
-        default_path = str(Path.home() / f"{self._capture_basename()}.csv")
+        default_path = str(tester_results_directory("exports") / f"{self._capture_basename()}.csv")
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
             self,
             "Save loopback CSV",
@@ -2379,6 +2491,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
 
         ts = datetime.now().strftime("%H:%M:%S")
         self._console.appendPlainText(f"[{ts}] {msg}")
+        append_tester_log(f"[{ts}] {msg}")
         self._console.verticalScrollBar().setValue(self._console.verticalScrollBar().maximum())
 
     # -----------------------------------------------------------------------
@@ -2414,26 +2527,133 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             if self.width() > max_w or self.height() > max_h:
                 self.resize(max_w, max_h)
 
-    def closeEvent(self, event: QtCore.QEvent) -> None:
-        self._close_after_cleanup = True
-        if self._worker is not None:
-            self._worker.stop()
-        if self._selftest_worker is not None:
-            self._selftest_worker.stop()
-        if self._connect_worker is not None and self._connect_worker.isRunning():
-            self._connect_worker.requestInterruption()
-        if self._has_active_work():
-            event.ignore()
-            self._set_manual_binding_controls()
+    def _continue_close(self) -> None:
+        if self._close_prompt_open or not self._close_after_cleanup:
             return
-        if self._outputs_owned():
-            try:
-                self._manual_diagnostic.close()
-            except Exception as exc:
-                self._log(f"[ERROR] Output recovery remains pending: {exc}")
+        if self._has_active_work():
+            if self._close_worker is None:
+                self._set_boot_status("Waiting for the board call to finish…", "active")
+        else:
+            QtCore.QTimer.singleShot(0, self.close)
+
+    @QtCore.Slot()
+    def _on_close_verification_finished(self) -> None:
+        worker = self._close_worker
+        self._close_worker = None
+        self._manual_diagnostic = None
+        worker.deleteLater()
+        if worker.error is None:
+            self._close_verified = self._close_after_cleanup
+            self._show_outputs_off()
+            self._log("Closeout verified that both DACs and all relays are off.")
+        else:
+            self._log(f"[ERROR] Closeout could not verify outputs off: {worker.error}")
+            self._show_recovery_needed("Closeout could not verify outputs off.")
+            if self._close_after_cleanup and not self._close_anyway and not self._close_prompt_open:
+                self._close_retry_or_exit(worker.error)
+                return
+        self._update_hw_enabled()
+        self._continue_close()
+
+    @QtCore.Slot()
+    def _on_close_timeout(self) -> None:
+        if self._close_anyway:
+            if any(thread is not None and thread.isRunning() for thread in self._work_threads()):
+                self._sync_cfg()
+                _save_config(self._cfg)
+                # The daily warning is flushed when its file is closed by _log.
+                for stream in (sys.stdout, sys.stderr):
+                    if stream is not None:
+                        try:
+                            stream.flush()
+                        except (OSError, ValueError):
+                            pass
+                os._exit(1)
+            self._continue_close()
+            return
+        if self._has_active_work():
+            self._close_retry_or_exit("The board check or diagnostic is still running. Outputs have not been verified off.")
+        else:
+            self._continue_close()
+
+    def _ask_close_action(self, detail: str) -> str | None:
+        dialog = QtWidgets.QMessageBox(self)
+        dialog.setWindowTitle("ADwin outputs not verified")
+        dialog.setIcon(QtWidgets.QMessageBox.Icon.Warning)
+        dialog.setText("The tester could not verify that the ADwin outputs are off.")
+        dialog.setInformativeText(detail)
+        retry = dialog.addButton("Retry", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+        close = dialog.addButton("Close anyway (outputs NOT verified)", QtWidgets.QMessageBox.ButtonRole.DestructiveRole)
+        dialog.setDefaultButton(retry)
+        dialog.exec()
+        if dialog.clickedButton() is close:
+            return "close"
+        if dialog.clickedButton() is retry:
+            return "retry"
+        return None
+
+    def _close_retry_or_exit(self, detail: str) -> None:
+        self._close_timer.stop()
+        self._close_prompt_open = True
+        try:
+            action = self._ask_close_action(detail)
+        finally:
+            self._close_prompt_open = False
+        if action == "close":
+            self._close_anyway = True
+            self._log("[WARNING] Closing at the operator's request. Outputs were not verified off.")
+            if self._has_active_work():
+                self._set_boot_status("Waiting for the board call to finish…", "active")
+                self._close_timer.start(500)
+            else:
+                self.close()
+        elif action == "retry":
+            if self._has_active_work():
+                self._close_timer.start()
+            else:
+                self._continue_close()
+        else:
+            self._close_after_cleanup = self._close_verified = False
+            self._update_hw_enabled()
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        if self._close_prompt_open or (self._close_anyway and self._has_active_work()):
+            event.ignore()
+            return
+        if not (self._close_verified or self._close_anyway):
+            self._close_after_cleanup = True
+            if self._worker is not None:
+                self._worker.stop()
+            if self._selftest_worker is not None:
+                self._selftest_worker.stop()
+            if self._connect_worker is not None:
+                self._connect_worker.requestInterruption()
+            if self._has_active_work():
+                event.ignore()
+                self._set_boot_status("Waiting for the board call to finish…", "active")
+                self._update_hw_enabled()
+                if not self._close_timer.isActive():
+                    self._close_timer.start()
+                return
+            manual = self._manual_diagnostic if self._outputs_owned() else None
+            ctrl = self._close_controller or (self._ctrl if self._booted or manual is not None else None)
+            if ctrl is not None:
+                event.ignore()
+                self._close_controller = ctrl
+                self._set_boot_status("Verifying outputs off before closing…", "active")
+                verify = manual.close if manual is not None else lambda: recover_af_diagnostic(ctrl)
+                self._close_worker = AdwinOutputWorker(verify, self)
+                self._close_worker.finished.connect(self._on_close_verification_finished)
+                self._close_worker.start()
+                self._close_timer.start()
+                self._update_hw_enabled()
+                return
+        self._close_timer.stop()
         self._sync_cfg()
         _save_config(self._cfg)
         super().closeEvent(event)
+        if self._close_anyway:
+            QtWidgets.QApplication.quit()
 
 
 # ---------------------------------------------------------------------------
