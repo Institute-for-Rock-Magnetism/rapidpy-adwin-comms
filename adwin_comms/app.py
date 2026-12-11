@@ -10,6 +10,7 @@ import sys
 import time
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
+from decimal import Decimal, ROUND_DOWN
 from pathlib import Path
 from typing import Optional
 
@@ -65,6 +66,95 @@ LOOPBACK_WIRING_TEXT = (
     "ADwin-light-16 loopback (37-pin D-sub): jumper pin 1 DAC1 to pin 5 ADC01(+) "
     "and pin 20 AGND DAC to pin 23 ADC01(-). Never connect pins 18, 19 or 36 (supply outputs)."
 )
+FULL_RANGE_WIRING = "For full range, unplug the station cable and fit the DAC-to-ADC loopback jumpers."
+DEFAULT_DRIVE_LIMIT_V = 1.0
+MIN_DRIVE_LIMIT_V = 0.05
+MAX_DRIVE_LIMIT_V = 9.999
+LIMITED_MODE = "amplifier_connected"
+FULL_RANGE_MODE = "loopback_only"
+FULL_RANGE_LABEL = "Loopback only - full range (amplifier unplugged)"
+
+
+def _validated_drive_limit(value) -> float:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and MIN_DRIVE_LIMIT_V <= value <= MAX_DRIVE_LIMIT_V:
+        # Match the voltage fields' 1 mV resolution without rounding the cap up.
+        return float(Decimal(str(value)).quantize(Decimal("0.001"), rounding=ROUND_DOWN))
+    return DEFAULT_DRIVE_LIMIT_V
+
+
+def check_drive_limit(volts: float, limit_v: float) -> None:
+    if not MIN_DRIVE_LIMIT_V <= limit_v <= 10.0:
+        raise AdwinError("Drive limit must be between 0.05 V and 10 V.")
+    if not math.isfinite(volts) or abs(volts) > limit_v:
+        raise AdwinError(f"Drive limit: {volts:+g} V refused (maximum magnitude {limit_v:g} V).")
+
+
+class DriveVoltageSpinBox(QtWidgets.QDoubleSpinBox):
+    """Keep a rejected entry from becoming an output at the spin box's bound."""
+
+    refused = QtCore.Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self._rejected_voltage = None
+        self.setKeyboardTracking(False)
+        self.lineEdit().textEdited.connect(self._clear_rejection)
+
+    def _clear_rejection(self):
+        self._rejected_voltage = None
+
+    def _over_limit_text(self, text):
+        volts, valid = self.locale().toDouble(text.removesuffix(self.suffix()).strip())
+        if valid and abs(volts) > self.maximum():
+            return volts
+        return None
+
+    def _reject(self, volts):
+        self._rejected_voltage = volts
+        try:
+            check_drive_limit(volts, self.maximum())
+        except AdwinError as exc:
+            self.refused.emit(str(exc))
+
+    def validate(self, text, pos):
+        if self._over_limit_text(text) is not None:
+            return QtGui.QValidator.State.Intermediate, text, pos
+        return super().validate(text, pos)
+
+    def fixup(self, text):
+        volts = self._over_limit_text(text)
+        if volts is not None:
+            self._reject(volts)
+        return super().fixup(text)
+
+    def setValue(self, value):
+        if not math.isfinite(value) or abs(value) > self.maximum():
+            self._reject(value)
+            return
+        self._clear_rejection()
+        super().setValue(value)
+
+    def stepBy(self, steps):
+        super().stepBy(steps)
+        self._clear_rejection()
+
+    def set_drive_range(self, minimum, maximum):
+        previous = self.value()
+        self.setRange(minimum, maximum)
+        if abs(previous) > maximum:
+            self._reject(previous)
+
+    def requested_voltage(self, limit_v: float) -> float:
+        volts = self._over_limit_text(self.lineEdit().text())
+        if volts is None:
+            volts = self._rejected_voltage
+        if volts is not None:
+            check_drive_limit(volts, limit_v)
+            raise AdwinError("Drive limit: re-enter the voltage before running the output.")
+        self.interpretText()
+        volts = self.value()
+        check_drive_limit(volts, limit_v)
+        return volts
 
 
 def loopback_wiring_image() -> Path:
@@ -75,7 +165,7 @@ def loopback_wiring_image() -> Path:
 def loopback_wiring_tooltip(intro: str) -> str:
     """Rich-text tooltip: *intro* followed by the DAC1 -> ADC01 jumper diagram."""
     from html import escape
-    body = "<br>".join(escape(line) for line in intro.splitlines())
+    body = "<br>".join(escape(line) for line in (*intro.splitlines(), FULL_RANGE_WIRING))
     image = loopback_wiring_image()
     if image.is_file():
         src = QtCore.QUrl.fromLocalFile(str(image)).toString()
@@ -292,6 +382,7 @@ class AdwinCommsConfig:
     sig_io_rate: float = 1000.0
     bit_labels: dict = field(default_factory=lambda: dict(_DEFAULT_BIT_LABELS))
     window_geometry: str = ""
+    amp_connected_max_v: float = DEFAULT_DRIVE_LIMIT_V
 
 
 def _load_config() -> AdwinCommsConfig:
@@ -302,6 +393,7 @@ def _load_config() -> AdwinCommsConfig:
         for k, v in raw.items():
             if hasattr(cfg, k):
                 setattr(cfg, k, v)
+        cfg.amp_connected_max_v = _validated_drive_limit(cfg.amp_connected_max_v)
         # Migrate the original placeholder sine defaults to values that are
         # visually meaningful on the loopback plot. VB6 assumes IORate/Freq
         # sets points-per-cycle; 100 Hz @ 500 Hz was only 5 samples/cycle.
@@ -370,6 +462,7 @@ class SineLoopbackWorker(QtCore.QObject):
         adc_chan: int,
         parent: QtCore.QObject | None = None,
         *, history_warning=None, firmware_version=None,
+        drive_limit_v: float = DEFAULT_DRIVE_LIMIT_V, drive_mode: str = LIMITED_MODE,
     ) -> None:
         super().__init__(parent)
         self._ctrl = ctrl
@@ -382,6 +475,8 @@ class SineLoopbackWorker(QtCore.QObject):
         self._stop = False
         self._history_warning = history_warning
         self._firmware_version = firmware_version
+        self._drive_limit_v = drive_limit_v
+        self._drive_mode = drive_mode
 
     def stop(self) -> None:
         self._stop = True
@@ -391,11 +486,14 @@ class SineLoopbackWorker(QtCore.QObject):
         try:
             if self._stop:
                 raise InterruptedError("Loopback cancelled before output initialization.")
+            check_drive_limit(self._amp, self._drive_limit_v)
             request = AdwinDenseCaptureRequest(
                 sine_freq_hz=self._freq, amplitude_v=self._amp, io_rate_hz=self._io_rate,
                 duration_s=self._duration, dac_chan=self._dac_chan, adc_chan=self._adc_chan,
             )
-            with af_diagnostic_operation(self._ctrl, {"action": "sine_loopback", "request": asdict(request)}) as observations:
+            plan = {"action": "sine_loopback", "request": asdict(request),
+                    "drive_limit_v": self._drive_limit_v, "drive_mode": self._drive_mode}
+            with af_diagnostic_operation(self._ctrl, plan) as observations:
                 result = run_observed(self._ctrl, self._ctrl.run_dense_loopback, request, source="adwin_comms",
                                       operation="sine_loopback", should_stop=lambda: self._stop,
                                       warning=self._history_warning, firmware_version=self._firmware_version)
@@ -421,7 +519,7 @@ class SelfTestWorker(QtCore.QObject):
 
     1. DLL / driver presence
     2. Board communication / digital-I/O readiness
-    3. DAC write + ADC read-back at ±5 V and 0 V (requires loopback cable)
+    3. DAC write + ADC read-back at up to ±5 V and at 0 V (requires loopback cable)
     4. Digital output set/get round-trip (relay bits 0..5 only)
     5. PAR write/read round-trip (PAR 79 — unlikely used by a real process)
     6. FPAR write/read round-trip (FPAR 79)
@@ -439,12 +537,15 @@ class SelfTestWorker(QtCore.QObject):
         dac_ch: int,
         adc_ch: int,
         parent: QtCore.QObject | None = None,
+        *, drive_limit_v: float = DEFAULT_DRIVE_LIMIT_V, drive_mode: str = LIMITED_MODE,
     ) -> None:
         super().__init__(parent)
         self._ctrl = ctrl
         self._dac_ch = dac_ch
         self._adc_ch = adc_ch
         self._stop = False
+        self._drive_limit_v = drive_limit_v
+        self._drive_mode = drive_mode
 
     def stop(self) -> None:
         self._stop = True
@@ -463,12 +564,38 @@ class SelfTestWorker(QtCore.QObject):
             self.step_done.emit(f"FAIL  {name}: exception — {exc}", False)
             return False
 
+    def _dac_loopback_step(self, target: float, scaled: bool) -> tuple[bool, str]:
+        check_drive_limit(target, self._drive_limit_v)
+        self._ctrl.set_dac(self._dac_ch, target)
+        try:
+            time.sleep(0.05)
+            volts = self._ctrl.get_adc(self._adc_ch)
+        finally:
+            if target:
+                check_drive_limit(0.0, self._drive_limit_v)
+                self._ctrl.set_dac(self._dac_ch, 0.0)
+        tolerance = abs(target) * 0.1 if target else 0.3
+        ok = abs(volts - target) < tolerance
+        detail = f"wrote {target:+.3f} V  read {volts:+.3f} V  (Δ={volts-target:.3f} V)"
+        if scaled:
+            detail += " (scaled from ±5 V by drive limit)"
+        if target and not ok and abs(volts) < tolerance:
+            detail += "  Check the loopback jumpers (pin 1→5, 20→23) and ADC channel."
+        return ok, detail
+
     @QtCore.Slot()
     def run(self) -> None:
         try:
             if self._stop:
                 raise InterruptedError("Self-test cancelled before output initialization.")
-            with af_diagnostic_operation(self._ctrl, {"action": "io_self_test", "dac_channel": self._dac_ch, "adc_channel": self._adc_ch}) as observations:
+            peak = min(5.0, self._drive_limit_v)
+            targets = (peak, -peak, 0.0)
+            for target in targets:
+                check_drive_limit(target, self._drive_limit_v)
+            plan = {"action": "io_self_test", "dac_channel": self._dac_ch, "adc_channel": self._adc_ch,
+                    "dac_test_voltages_v": targets, "drive_limit_v": self._drive_limit_v,
+                    "drive_mode": self._drive_mode}
+            with af_diagnostic_operation(self._ctrl, plan) as observations:
                 self._observations = observations
                 self._ctrl.recover_safe_field()
                 passed = 0
@@ -492,48 +619,11 @@ class SelfTestWorker(QtCore.QObject):
                 if self._step("Board communication / I/O", t_ver):
                     passed += 1
 
-                # ── Test 3a: DAC → ADC loopback at +5 V ────────────────────────────
-                def t_dac_pos():
-                    self._ctrl.set_dac(self._dac_ch, 5.0)
-                    time.sleep(0.05)
-                    v = self._ctrl.get_adc(self._adc_ch)
-                    self._ctrl.set_dac(self._dac_ch, 0.0)
-                    ok = abs(v - 5.0) < 0.5
-                    hint = ""
-                    if abs(v) < 0.05:
-                        hint = ("  Likely no loopback jumpers (pin 1→5, 20→23; hover Run Self-Test for the diagram), "
-                                "wrong ADC channel, or open input.")
-                    return ok, f"wrote +5.000V  read {v:+.3f}V  (Δ={v-5:.3f}V){hint}"
-                total += 1
-                if self._step("DAC→ADC loopback +5V", t_dac_pos):
-                    passed += 1
-
-                # ── Test 3b: DAC → ADC loopback at −5 V ────────────────────────────
-                def t_dac_neg():
-                    self._ctrl.set_dac(self._dac_ch, -5.0)
-                    time.sleep(0.05)
-                    v = self._ctrl.get_adc(self._adc_ch)
-                    self._ctrl.set_dac(self._dac_ch, 0.0)
-                    ok = abs(v - (-5.0)) < 0.5
-                    hint = ""
-                    if abs(v) < 0.05:
-                        hint = ("  Likely no loopback jumpers (pin 1→5, 20→23; hover Run Self-Test for the diagram), "
-                                "wrong ADC channel, or open input.")
-                    return ok, f"wrote -5.000V  read {v:+.3f}V  (Δ={v+5:.3f}V){hint}"
-                total += 1
-                if self._step("DAC→ADC loopback −5V", t_dac_neg):
-                    passed += 1
-
-                # ── Test 3c: DAC → ADC at 0 V ──────────────────────────────────────
-                def t_dac_zero():
-                    self._ctrl.set_dac(self._dac_ch, 0.0)
-                    time.sleep(0.05)
-                    v = self._ctrl.get_adc(self._adc_ch)
-                    ok = abs(v) < 0.3
-                    return ok, f"wrote 0.000V   read {v:+.3f}V"
-                total += 1
-                if self._step("DAC→ADC loopback 0V", t_dac_zero):
-                    passed += 1
+                for target in targets:
+                    total += 1
+                    if self._step(f"DAC→ADC loopback {target:+g} V",
+                                  lambda: self._dac_loopback_step(target, target != 0 and peak < 5.0)):
+                        passed += 1
 
                 # ── Test 4: Digital output set/get round-trip ───────────────────────
                 def t_digout():
@@ -856,6 +946,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self._cfg = _load_config()
+        self._drive_mode = LIMITED_MODE
         self._ctrl: Optional[AdwinAFController] = None
         self._connect_worker: AdwinConnectWorker | None = None
         self._close_controller: AdwinAFController | None = None
@@ -1032,6 +1123,8 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._continue_close()
 
     def _manual_write(self, request, action, message):
+        limit_v = self._drive_limit_v()
+        request = dict(request, drive_mode=self._drive_mode, drive_limit_v=limit_v)
         manual = self._manual_diagnostic if self._outputs_owned() else None
         word = request.get("word", self._digout_state if manual else 0)
         voltages = self._manual_dac_voltages.copy() if manual else {}
@@ -1040,11 +1133,16 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         all_off = word == 0 and not any(voltages.values())
 
         if all_off:
-            task = manual.close if manual else lambda: recover_af_diagnostic(self._ctrl)
+            write = manual.close if manual else lambda: recover_af_diagnostic(self._ctrl)
         else:
             if manual is None:
                 manual = self._manual_diagnostic = ManualAdwinDiagnostic(self._ctrl)
-            task = lambda: manual.write(request, action)
+            write = lambda: manual.write(request, action)
+
+        def task():
+            if "voltage" in request:
+                check_drive_limit(request["voltage"], limit_v)
+            write()
 
         def written():
             if all_off:
@@ -1058,13 +1156,88 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._start_output_worker(task, written, "Verifying outputs off…" if all_off else "Writing manual output…")
 
     def _update_hw_enabled(self) -> None:
-        enabled = self._ctrl is not None and not self._has_active_work() and not self._close_after_cleanup
+        available = not self._has_active_work() and not self._close_after_cleanup
+        enabled = self._ctrl is not None and available
         booted = enabled and self._booted
         for w in self._hw_widgets:
             w.setEnabled(enabled)
         for w in self._booted_widgets:
             w.setEnabled(booted)
+        self._combo_drive_mode.setEnabled(available)
+        self._spin_drive_limit.setEnabled(available)
         self._set_manual_binding_controls()
+
+    def _drive_limit_v(self) -> float:
+        return 10.0 if self._drive_mode == FULL_RANGE_MODE else self._cfg.amp_connected_max_v
+
+    def _limited_mode_label(self) -> str:
+        return f"Amplifier connected - limited to {self._cfg.amp_connected_max_v:g} V"
+
+    def _refresh_drive_controls(self) -> None:
+        full_range = self._drive_mode == FULL_RANGE_MODE
+        limit_v = self._drive_limit_v()
+        self._combo_drive_mode.setItemText(0, self._limited_mode_label())
+        with QtCore.QSignalBlocker(self._combo_drive_mode), QtCore.QSignalBlocker(self._spin_drive_limit):
+            self._combo_drive_mode.setCurrentIndex(int(full_range))
+            self._spin_drive_limit.setValue(self._cfg.amp_connected_max_v)
+        self._spin_dac_v.set_drive_range(-limit_v, limit_v)
+        self._spin_amp.set_drive_range(0.001, min(limit_v, MAX_DRIVE_LIMIT_V))
+        self._lbl_dac_range.setText(f"±{limit_v:g} V")
+        set_status_chip(self._lbl_drive_mode, FULL_RANGE_LABEL if full_range else self._limited_mode_label(),
+                        "warning" if full_range else "ready")
+
+    def _confirm_full_range(self) -> bool:
+        dialog = QtWidgets.QMessageBox(self)
+        dialog.setWindowTitle("Drive limit")
+        dialog.setIcon(QtWidgets.QMessageBox.Icon.Warning)
+        dialog.setText("Only use full range with the station cable unplugged and the DAC jumpered to the ADC. "
+                       "Confirm the amplifier is disconnected or switched off.")
+        use_full = dialog.addButton("Use full range", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+        keep = dialog.addButton("Keep limit", QtWidgets.QMessageBox.ButtonRole.RejectRole)
+        dialog.setDefaultButton(keep)
+        dialog.setEscapeButton(keep)
+        dialog.exec()
+        return dialog.clickedButton() is use_full
+
+    def _drive_mode_changed(self, index: int) -> None:
+        with QtCore.QSignalBlocker(self._combo_drive_mode):
+            self._combo_drive_mode.setCurrentIndex(int(self._drive_mode == FULL_RANGE_MODE))
+        mode = FULL_RANGE_MODE if index == 1 else LIMITED_MODE
+        if mode == FULL_RANGE_MODE and not self._confirm_full_range():
+            return
+        self._change_drive_settings(mode, self._cfg.amp_connected_max_v)
+
+    def _drive_cap_changed(self, value: float) -> None:
+        with QtCore.QSignalBlocker(self._spin_drive_limit):
+            self._spin_drive_limit.setValue(self._cfg.amp_connected_max_v)
+        self._change_drive_settings(self._drive_mode, _validated_drive_limit(value))
+
+    def _change_drive_settings(self, mode: str, cap_v: float) -> None:
+        if self._has_active_work() or self._close_after_cleanup:
+            return
+
+        def apply():
+            old_mode, old_cap = self._drive_mode, self._cfg.amp_connected_max_v
+            self._drive_mode, self._cfg.amp_connected_max_v = mode, cap_v
+            self.statusBar().clearMessage()
+            self._refresh_drive_controls()
+            if mode != old_mode:
+                self._log(f"Drive limit mode: {self._lbl_drive_mode.text()}")
+            if cap_v != old_cap:
+                self._log(f"Amplifier-connected drive cap changed from {old_cap:g} V to {cap_v:g} V.")
+                _save_config(self._cfg)
+
+        held_above_cap = mode == LIMITED_MODE and any(abs(v) > cap_v for v in self._manual_dac_voltages.values())
+        if not held_above_cap:
+            apply()
+        elif self._outputs_owned():
+            self._prepare_output_operation(apply)
+        else:
+            self._drive_refused("Verify outputs off before applying the lower drive limit.")
+
+    def _drive_refused(self, message: str) -> None:
+        self.statusBar().showMessage(message)
+        self._log(f"[WARNING] {message}")
 
     # -----------------------------------------------------------------------
     # UI construction
@@ -1207,6 +1380,9 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         h_splitter.setSizes([585, 675])
         h_splitter.setStretchFactor(0, 0)
         h_splitter.setStretchFactor(1, 1)
+        self._spin_amp.refused.connect(self._drive_refused)
+        self._spin_dac_v.refused.connect(self._drive_refused)
+        self._refresh_drive_controls()
 
     # ── Readouts & always-visible safety controls ─────────────────────────
     def _build_readout_strip(self) -> QtWidgets.QFrame:
@@ -1238,6 +1414,10 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._lbl_adc_result.setObjectName("adcReadout")
         self._lbl_adc_result.setAccessibleName("Latest direct ADC voltage reading")
         lay.addWidget(make_cell("LAST ADC READ", self._lbl_adc_result))
+
+        self._lbl_drive_mode = QtWidgets.QLabel()
+        self._lbl_drive_mode.setWordWrap(True)
+        lay.addWidget(make_cell("DRIVE LIMIT", self._lbl_drive_mode))
 
         lay.addStretch(1)
 
@@ -1480,6 +1660,26 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
     def _build_dac_adc_card(self) -> QtWidgets.QFrame:
         frame, layout = self._card("Direct DAC / ADC")
 
+        self._combo_drive_mode = QtWidgets.QComboBox()
+        self._combo_drive_mode.setAccessibleName("Drive limit")
+        self._combo_drive_mode.addItems([self._limited_mode_label(), FULL_RANGE_LABEL])
+        self._combo_drive_mode.currentIndexChanged.connect(self._drive_mode_changed)
+
+        self._spin_drive_limit = QtWidgets.QDoubleSpinBox()
+        self._spin_drive_limit.setAccessibleName("Amplifier-connected maximum voltage")
+        self._spin_drive_limit.setDecimals(3)
+        self._spin_drive_limit.setRange(MIN_DRIVE_LIMIT_V, MAX_DRIVE_LIMIT_V)
+        self._spin_drive_limit.setSingleStep(0.05)
+        self._spin_drive_limit.setSuffix(" V")
+        self._spin_drive_limit.setKeyboardTracking(False)
+        self._spin_drive_limit.valueChanged.connect(self._drive_cap_changed)
+        label = QtWidgets.QLabel("Drive limit")
+        label.setBuddy(self._combo_drive_mode)
+        cap_label = QtWidgets.QLabel("Amplifier cap")
+        cap_label.setBuddy(self._spin_drive_limit)
+        layout.addWidget(self._row(label, self._combo_drive_mode))
+        layout.addWidget(self._row(cap_label, self._spin_drive_limit))
+
         note = QtWidgets.QLabel(
             "No process file required — works immediately after board boot.\n"
             "Manual outputs remain owned until Recover Outputs Off verifies cleanup."
@@ -1506,17 +1706,17 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
 
         lbl_dac_v = QtWidgets.QLabel("Output (V):")
         lbl_dac_v.setObjectName("fieldLabel")
-        self._spin_dac_v = QtWidgets.QDoubleSpinBox()
+        self._spin_dac_v = DriveVoltageSpinBox()
         self._spin_dac_v.setRange(-10.0, 10.0)
         self._spin_dac_v.setDecimals(3)
         self._spin_dac_v.setSingleStep(0.1)
         self._spin_dac_v.setFixedWidth(120)
-        self._spin_dac_v.setAccessibleName("Direct DAC output voltage in volts, minus 10 to plus 10")
-        self._spin_dac_v.setToolTip("DAC output setpoint in volts (−10.000 V to +10.000 V)")
+        self._spin_dac_v.setAccessibleName("Direct DAC output voltage")
+        self._spin_dac_v.setToolTip("DAC output setpoint in volts, subject to the active drive limit.")
         lbl_dac_v.setBuddy(self._spin_dac_v)
 
-        lbl_dac_range = QtWidgets.QLabel("±10 V")
-        lbl_dac_range.setObjectName("rangeHint")
+        self._lbl_dac_range = QtWidgets.QLabel()
+        self._lbl_dac_range.setObjectName("rangeHint")
 
         self._btn_write_dac = QtWidgets.QPushButton("Write DAC")
         self._btn_write_dac.setObjectName("compactBtn")
@@ -1529,7 +1729,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         grid.addWidget(self._spin_dac_direct, 0, 1)
         grid.addWidget(lbl_dac_v, 0, 2)
         grid.addWidget(self._spin_dac_v, 0, 3)
-        grid.addWidget(lbl_dac_range, 0, 4)
+        grid.addWidget(self._lbl_dac_range, 0, 4)
         grid.addWidget(self._btn_write_dac, 0, 6)
 
         # Row 1: Direct ADC read
@@ -1567,9 +1767,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         frame, layout = self._card("Sine Loopback Test")
 
         warn = QtWidgets.QLabel(
-            "⚠  Do NOT connect coils or amplifier. Unplug the station cable and jumper "
-            "DAC1 (pin 1) → ADC01+ (pin 5) and AGND DAC (pin 20) → ADC01− (pin 23). "
-            "Hover for the wiring diagram."
+            "⚠  " + FULL_RANGE_WIRING + " Hover for the wiring diagram."
         )
         warn.setWordWrap(True)
         warn.setToolTip(loopback_wiring_tooltip("DAC → ADC self-loopback wiring for the ADwin-light-16."))
@@ -1599,13 +1797,13 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._spin_freq.setAccessibleName("Sine loopback frequency in hertz, 0.1 to 10000")
         left_form.addRow("Frequency:", self._spin_freq)
 
-        self._spin_amp = QtWidgets.QDoubleSpinBox()
+        self._spin_amp = DriveVoltageSpinBox()
         self._spin_amp.setRange(0.001, 9.999)
         self._spin_amp.setDecimals(3)
         self._spin_amp.setValue(self._cfg.sig_amp)
         self._spin_amp.setSuffix(" V")
         self._spin_amp.setMinimumWidth(108)
-        self._spin_amp.setAccessibleName("Sine loopback amplitude in volts, 0.001 to 9.999")
+        self._spin_amp.setAccessibleName("Sine loopback amplitude in volts")
         left_form.addRow("Amplitude:", self._spin_amp)
 
         self._spin_dur = QtWidgets.QDoubleSpinBox()
@@ -2082,7 +2280,12 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         if self._ctrl is None or not self._booted or self._has_active_work() or self._close_after_cleanup:
             return
         ch = self._spin_dac_direct.value()
-        v = self._spin_dac_v.value()
+        try:
+            v = self._spin_dac_v.requested_voltage(self._drive_limit_v())
+        except AdwinError as exc:
+            self._drive_refused(str(exc))
+            return
+        self.statusBar().clearMessage()
         self._manual_write(
             {"action": "dac_output", "channel": ch, "voltage": v},
             lambda: self._ctrl.set_dac(ch, v), f"DAC ch{ch} → {v:+.3f} V",
@@ -2111,7 +2314,12 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             return
 
         freq = self._spin_freq.value()
-        amp = self._spin_amp.value()
+        try:
+            amp = self._spin_amp.requested_voltage(min(self._drive_limit_v(), MAX_DRIVE_LIMIT_V))
+        except AdwinError as exc:
+            self._drive_refused(str(exc))
+            return
+        self.statusBar().clearMessage()
         dur = self._spin_dur.value()
         io_rate = self._spin_iorate.value()
         dac_ch = self._spin_dac_sig.value()
@@ -2135,6 +2343,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._worker = SineLoopbackWorker(
             self._ctrl, freq, amp, dur, io_rate, dac_ch, adc_ch,
             history_warning=self.history_warning.emit, firmware_version=self._history_firmware_version,
+            drive_limit_v=min(self._drive_limit_v(), MAX_DRIVE_LIMIT_V), drive_mode=self._drive_mode,
         )
         self._worker_thread = QtCore.QThread(self)
         self._worker.moveToThread(self._worker_thread)
@@ -2238,7 +2447,8 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._btn_selftest.setEnabled(False)
         self._log(f"[SELFTEST] Starting — DAC ch{dac_ch} → ADC ch{adc_ch} (loopback cable needed)")
 
-        self._selftest_worker = SelfTestWorker(self._ctrl, dac_ch, adc_ch)
+        self._selftest_worker = SelfTestWorker(self._ctrl, dac_ch, adc_ch,
+                                              drive_limit_v=self._drive_limit_v(), drive_mode=self._drive_mode)
         self._selftest_thread = QtCore.QThread(self)
         self._selftest_worker.moveToThread(self._selftest_thread)
         self._selftest_thread.started.connect(self._selftest_worker.run)
