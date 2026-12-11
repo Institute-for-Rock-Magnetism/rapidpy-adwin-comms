@@ -47,12 +47,169 @@ from rapidpy_common.glass import (  # noqa: E402
 from rapidpy_common.ui import (  # noqa: E402
     workspace_window_size,
     apply_window_bounds_guard,
+    load_app_icon,
     set_app_icon,
 )
 from rapidpy_common.af_diagnostic_safety import (  # noqa: E402
     af_diagnostic_operation, recover_af_diagnostic, ManualAdwinDiagnostic,
 )
 from rapidpy_common.hardware_safety import HardwareSafetyError  # noqa: E402
+
+
+# App-local glass theme
+# ---------------------------------------------------------------------------
+_ADWIN_COMMS_QSS = f"""
+QWidget#glassBackdrop QFrame#glassHeader {{
+    border-radius: 16px;
+}}
+QWidget#glassBackdrop QLabel#glassHeaderTitle {{
+    font-size: 19px;
+    font-weight: 780;
+}}
+QWidget#glassBackdrop QLabel#glassHeaderSubtitle {{
+    font-size: 11px;
+}}
+QWidget#glassBackdrop QLabel#statusChip {{
+    font-size: 11px;
+    padding: 3px 9px;
+    border-radius: 9px;
+    font-weight: 700;
+}}
+QWidget#glassBackdrop QFrame#telemetryStrip {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 rgba(255, 255, 255, 0.78), stop:1 rgba(255, 255, 255, 0.54));
+    border: 1px solid rgba(255, 255, 255, 0.92);
+    border-bottom: 1px solid rgba(122, 2, 25, 0.18);
+    border-radius: 14px;
+}}
+QWidget#glassBackdrop QFrame#telemetryCell {{
+    background: rgba(255, 255, 255, 0.58);
+    border: 1px solid rgba(122, 2, 25, 0.14);
+    border-radius: 10px;
+}}
+QWidget#glassBackdrop QLabel#telemetryKey {{
+    color: {GLASS.muted};
+    font-size: 9px;
+    font-weight: 720;
+    letter-spacing: 0.6px;
+}}
+QWidget#glassBackdrop QLabel#rangeHint {{
+    color: {GLASS.muted};
+    font-size: 11px;
+}}
+QWidget#glassBackdrop QLabel#fieldLabel {{
+    color: {GLASS.ink};
+    font-weight: 600;
+}}
+QWidget#glassBackdrop QLineEdit,
+QWidget#glassBackdrop QSpinBox,
+QWidget#glassBackdrop QDoubleSpinBox {{
+    min-height: 18px;
+    padding: 3px 8px;
+    border-radius: 9px;
+}}
+QWidget#glassBackdrop QSpinBox,
+QWidget#glassBackdrop QDoubleSpinBox {{
+    padding-right: 26px;
+}}
+QWidget#glassBackdrop QLabel#adcReadout {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 rgba(255, 255, 255, 0.88), stop:1 rgba(255, 255, 255, 0.64));
+    border: 1px solid rgba(122, 2, 25, 0.24);
+    border-radius: 9px;
+    padding: 3px 9px;
+    color: {GLASS.maroon_dark};
+    font-family: Consolas, "Cascadia Mono", monospace;
+    font-size: 12px;
+    font-weight: 750;
+}}
+QWidget#glassBackdrop QLabel#digoutBadge {{
+    background: rgba(255, 255, 255, 0.72);
+    border: 1px solid rgba(122, 2, 25, 0.20);
+    border-radius: 9px;
+    padding: 3px 9px;
+    color: {GLASS.ink};
+    font-family: Consolas, "Cascadia Mono", monospace;
+    font-size: 11px;
+    font-weight: 700;
+}}
+QWidget#glassBackdrop QPushButton#safetyStop {{
+    color: #7c2d12;
+    background: rgba(254, 243, 199, 0.92);
+    border: 1px solid rgba(180, 83, 9, 0.55);
+    border-radius: 10px;
+    padding: 5px 13px;
+    font-weight: 750;
+}}
+QWidget#glassBackdrop QPushButton#safetyStop:hover:enabled {{
+    background: rgba(253, 230, 138, 0.98);
+    border-color: rgba(180, 83, 9, 0.82);
+}}
+QWidget#glassBackdrop QPushButton#safetyStop:disabled {{
+    color: rgba(73, 59, 62, 0.62);
+    background: rgba(255, 255, 255, 0.42);
+    border: 1px dashed rgba(122, 2, 25, 0.28);
+    font-weight: 600;
+}}
+QWidget#glassBackdrop QPushButton#safetyRecover {{
+    color: #fff9eb;
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+        stop:0 #b91c1c, stop:1 {GLASS.maroon_dark});
+    border: 1px solid rgba(255, 255, 255, 0.45);
+    border-radius: 10px;
+    padding: 5px 13px;
+    font-weight: 750;
+}}
+QWidget#glassBackdrop QPushButton#safetyRecover:hover:enabled {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+        stop:0 #dc2626, stop:1 #6b0218);
+}}
+QWidget#glassBackdrop QPushButton#safetyRecover:focus:enabled {{
+    border: 2px solid {GLASS.gold};
+}}
+QWidget#glassBackdrop QPushButton#safetyRecover:disabled {{
+    color: rgba(127, 29, 29, 0.64);
+    background: rgba(254, 226, 226, 0.48);
+    border: 1px dashed rgba(185, 28, 28, 0.36);
+    font-weight: 620;
+}}
+QWidget#glassBackdrop QPushButton#relayToggle {{
+    min-height: 31px;
+    padding: 3px 6px;
+    border-radius: 9px;
+    font-size: 11px;
+    font-weight: 680;
+}}
+QWidget#glassBackdrop QPushButton#compactBtn,
+QWidget#glassBackdrop QPushButton#accent {{
+    padding: 5px 11px;
+    border-radius: 10px;
+}}
+QWidget#glassBackdrop QFrame#card {{
+    border-radius: 16px;
+}}
+QWidget#glassBackdrop QLabel#cardTitle {{
+    font-size: 13px;
+    font-weight: 760;
+}}
+QWidget#glassBackdrop QFrame#plotContainer {{
+    background: rgba(255, 255, 255, 0.55);
+    border: 1px solid rgba(122, 2, 25, 0.16);
+    border-radius: 11px;
+}}
+QWidget#glassBackdrop QTabWidget#diagTabs::pane {{
+    background: transparent;
+    border: none;
+    border-top: 1px solid rgba(122, 2, 25, 0.14);
+    top: -1px;
+}}
+QWidget#glassBackdrop QTabWidget#diagTabs QTabBar::tab {{
+    padding: 5px 13px;
+    border-radius: 9px;
+    margin: 0px 4px 5px 0px;
+    font-size: 12px;
+}}
+"""
 
 
 # ---------------------------------------------------------------------------
@@ -685,6 +842,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
     ) -> None:
         """Modal error dialog with structured fix instructions."""
         dlg = QtWidgets.QDialog(self)
+        dlg.setObjectName("glassDialog")
         dlg.setWindowTitle(f"ADwin  \u2014  {title}")
         dlg.setMinimumWidth(540)
         dlg.setMaximumWidth(720)
@@ -771,12 +929,12 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         frame = self.frameGeometry()
         self.move(max(area.left(), min(frame.left(), area.right() - frame.width() + 1)),
                   max(area.top(), min(frame.top(), area.bottom() - frame.height() + 1)))
-        self._set_compact_layout(self.width() < 1240)
+        self._set_compact_layout(self.width() < 1120)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         if hasattr(self, "_compact_tabs"):
-            self._set_compact_layout(self.width() < 1240)
+            self._set_compact_layout(self.width() < 1120)
 
     def _set_compact_layout(self, compact) -> None:
         if self._compact_layout == compact:
@@ -784,7 +942,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._compact_layout = compact
         if compact:
             self._compact_tabs.addTab(self._controls_scroll, "Controls")
-            self._compact_tabs.addTab(self._plot_card, "Plots")
+            self._compact_tabs.addTab(self._plot_card, "Plots & Diagnostics")
             self._splitter.hide()
             self._compact_tabs.show()
         else:
@@ -793,112 +951,176 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             self._splitter.addWidget(self._controls_scroll)
             self._splitter.addWidget(self._plot_card)
             self._compact_tabs.hide()
+            self._controls_scroll.show()
+            self._plot_card.show()
             self._splitter.show()
-            self._splitter.setSizes([720, 900])
+            left_w = max(560, min(640, int(self.width() * 0.44)))
+            self._splitter.setSizes([left_w, max(480, self.width() - left_w)])
 
     def _build_ui(self) -> None:
         self.setWindowTitle("ADwin Communication Tester")
-        self.setMinimumSize(1100, 650)
-        self.resize(1280, 780)
+        self.setMinimumSize(960, 640)
+        self.resize(1280, 800)
+        self.setStyleSheet(_ADWIN_COMMS_QSS)
 
         # ── Root ────────────────────────────────────────────────────────────
         root = QtWidgets.QWidget()
-        root_layout = QtWidgets.QHBoxLayout(root)
+        root_layout = QtWidgets.QVBoxLayout(root)
         root_layout.setContentsMargins(0, 0, 0, 0)
-        root_layout.setSpacing(8)
+        root_layout.setSpacing(6)
         self.header = install_glass_shell(
             self,
             root,
             title="ADwin Communication Tester",
             subtitle="Board boot, relay outputs, direct DAC/ADC and board-timed sine loopback for the AF waveform controller.",
+            margins=10,
         )
+        if isinstance(self.header.layout(), QtWidgets.QHBoxLayout):
+            self.header.layout().setContentsMargins(14, 7, 12, 7)
+        if self.centralWidget() is not None and self.centralWidget().layout() is not None:
+            self.centralWidget().layout().setSpacing(6)
+        # Add subtle app icon mark to the left of the glass header title
+        assets_dir = Path(__file__).resolve().parent.parent / "assets"
+        icon = load_app_icon("adwin_icon.png", assets_dir)
+        if not icon.isNull() and isinstance(self.header.layout(), QtWidgets.QHBoxLayout):
+            mark = QtWidgets.QLabel()
+            mark.setPixmap(icon.pixmap(32, 32))
+            mark.setFixedSize(32, 32)
+            mark.setAccessibleName("ADwin Communication Tester icon")
+            self.header.layout().insertWidget(0, mark)
 
         # Lists populated by card builders, used in _update_hw_enabled
         self._hw_widgets: list[QtWidgets.QWidget] = []
         self._booted_widgets: list[QtWidgets.QWidget] = []
 
-        # ── Horizontal splitter: left = controls+console | right = plot+selftest ──
+        # ── Readouts and safety controls ────────────────────
+        root_layout.addWidget(self._build_readout_strip())
+
+        # ── Horizontal splitter: left = hardware controls | right = plot + diagnostics ──
         h_splitter = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
         h_splitter.setHandleWidth(6)
         h_splitter.setChildrenCollapsible(False)
         self._splitter = h_splitter
         self._compact_layout = False
         self._compact_tabs = QtWidgets.QTabWidget()
+        self._compact_tabs.setAccessibleName("Compact workspace view selector")
         self._compact_tabs.hide()
-        root_layout.addWidget(self._compact_tabs)
-        root_layout.addWidget(h_splitter)
+        root_layout.addWidget(self._compact_tabs, 1)
+        root_layout.addWidget(h_splitter, 1)
 
-        # ── LEFT: vertical splitter — 2×3 card grid (top) + console (bottom) ──
+        # ── LEFT: scrollable control cards (all 4 primary cards visible at 1280x800) ──
         left_scroll = QtWidgets.QScrollArea()
         left_scroll.setObjectName("panelScroll")
         left_scroll.setWidgetResizable(True)
         left_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
-        left_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
-        left_scroll.setMinimumHeight(100)
+        left_scroll.setMinimumWidth(540)
+        left_scroll.setMaximumWidth(660)
         left_container = QtWidgets.QWidget()
         ctrl_grid = QtWidgets.QGridLayout(left_container)
-        ctrl_grid.setContentsMargins(4, 2, 10, 12)
-        ctrl_grid.setSpacing(10)
+        ctrl_grid.setContentsMargins(2, 1, 6, 4)
+        ctrl_grid.setSpacing(7)
         ctrl_grid.setColumnStretch(0, 1)
         ctrl_grid.setColumnStretch(1, 1)
-        left_container.setMaximumWidth(630)  # prevent grid from exceeding panel width
         left_scroll.setWidget(left_container)
 
         # Row 0: Board Config | Relay Test
-        ctrl_grid.addWidget(self._build_board_card(),   0, 0)
-        ctrl_grid.addWidget(self._build_relay_card(),   0, 1)
-        # Row 1: Device-number diagnostics spans both columns
-        ctrl_grid.addWidget(self._build_device_diag_card(), 1, 0, 1, 2)
-        # Row 2: Direct DAC/ADC spans both columns
-        ctrl_grid.addWidget(self._build_dac_adc_card(), 2, 0, 1, 2)
-        # Row 3: Sine Loopback spans both columns
-        ctrl_grid.addWidget(self._build_siggen_card(),  3, 0, 1, 2)
-        # No row stretch — cards pack tightly; console fills remaining height
+        ctrl_grid.addWidget(self._build_board_card(), 0, 0)
+        ctrl_grid.addWidget(self._build_relay_card(), 0, 1)
+        # Row 1: Direct DAC / ADC (spans both columns)
+        ctrl_grid.addWidget(self._build_dac_adc_card(), 1, 0, 1, 2)
+        # Row 2: Sine Loopback Test (spans both columns)
+        ctrl_grid.addWidget(self._build_siggen_card(), 2, 0, 1, 2)
+        # Row 3: Device # Diagnostics (troubleshooting — expands cleanly on tall screens)
+        ctrl_grid.addWidget(self._build_device_diag_card(), 3, 0, 1, 2)
+        ctrl_grid.setRowStretch(3, 1)
 
-        left_vsplitter = QtWidgets.QSplitter(QtCore.Qt.Vertical)
-        left_vsplitter.setHandleWidth(6)
-        left_vsplitter.setChildrenCollapsible(False)
-        left_vsplitter.addWidget(left_scroll)
-        left_vsplitter.addWidget(self._build_console_card())
-        # Cards area stays fixed; console takes all extra vertical space
-        left_vsplitter.setSizes([560, 130])
-        left_vsplitter.setStretchFactor(0, 0)
-        left_vsplitter.setStretchFactor(1, 1)
-        left_vsplitter.setMaximumWidth(640)
-
-        h_splitter.addWidget(left_vsplitter)
-
-        # ── RIGHT: vertical splitter — plot (dominant) + self-test results ──
+        # ── RIGHT: vertical splitter — dominant plot (top) + Console/Self-Test tabs (bottom) ──
         v_splitter = QtWidgets.QSplitter(QtCore.Qt.Vertical)
         v_splitter.setHandleWidth(6)
         v_splitter.setChildrenCollapsible(False)
 
         v_splitter.addWidget(self._build_plot_panel())
-        v_splitter.addWidget(self._build_selftest_panel())
+        v_splitter.addWidget(self._build_diagnostics_tabs_panel())
 
-        # Plot ~60%, self-test results ~40%
-        v_splitter.setSizes([420, 260])
+        # Plot ~63%, Console / Self-Test tabs ~37%
+        v_splitter.setSizes([460, 260])
         v_splitter.setStretchFactor(0, 3)
         v_splitter.setStretchFactor(1, 2)
 
-        self._controls_scroll = left_vsplitter
+        self._controls_scroll = left_scroll
         self._plot_card = v_splitter
+        h_splitter.addWidget(left_scroll)
         h_splitter.addWidget(v_splitter)
 
-        # Left controls ~640px, right plot+selftest fills rest
-        h_splitter.setSizes([640, 700])
+        h_splitter.setSizes([585, 675])
         h_splitter.setStretchFactor(0, 0)
         h_splitter.setStretchFactor(1, 1)
+
+    # ── Readouts & always-visible safety controls ─────────────────────────
+    def _build_readout_strip(self) -> QtWidgets.QFrame:
+        strip = QtWidgets.QFrame()
+        strip.setObjectName("telemetryStrip")
+        apply_glass_shadow(strip, blur=20, offset_y=4, alpha=24)
+        lay = QtWidgets.QHBoxLayout(strip)
+        lay.setContentsMargins(10, 5, 10, 5)
+        lay.setSpacing(8)
+
+        def make_cell(key_text: str, value_widget: QtWidgets.QWidget) -> QtWidgets.QFrame:
+            cell = QtWidgets.QFrame()
+            cell.setObjectName("telemetryCell")
+            cl = QtWidgets.QVBoxLayout(cell)
+            cl.setContentsMargins(9, 3, 9, 3)
+            cl.setSpacing(0)
+            k = QtWidgets.QLabel(key_text)
+            k.setObjectName("telemetryKey")
+            cl.addWidget(k)
+            cl.addWidget(value_widget)
+            return cell
+
+        self._lbl_digout = QtWidgets.QLabel("Digout: 0x00")
+        self._lbl_digout.setObjectName("digoutBadge")
+        self._lbl_digout.setAccessibleName("Digital output hex word")
+        lay.addWidget(make_cell("DIGITAL OUTPUTS", self._lbl_digout))
+
+        self._lbl_adc_result = QtWidgets.QLabel("—  V")
+        self._lbl_adc_result.setObjectName("adcReadout")
+        self._lbl_adc_result.setAccessibleName("Latest direct ADC voltage reading")
+        lay.addWidget(make_cell("LAST ADC READ", self._lbl_adc_result))
+
+        lay.addStretch(1)
+
+        # Always-visible abort / output-recovery controls
+        self._btn_stop_sig = QtWidgets.QPushButton("■  Stop Capture")
+        self._btn_stop_sig.setObjectName("safetyStop")
+        self._btn_stop_sig.setEnabled(False)
+        self._btn_stop_sig.setToolTip("Request cancellation of the active ADwin sine loopback capture.")
+        self._btn_stop_sig.setAccessibleName("Stop active sine loopback capture")
+        self._btn_stop_sig.clicked.connect(self._stop_sig)
+        lay.addWidget(self._btn_stop_sig)
+
+        self._btn_recover_outputs = QtWidgets.QPushButton("Recover Outputs Off")
+        self._btn_recover_outputs.setObjectName("safetyRecover")
+        self._btn_recover_outputs.setToolTip(
+            "Stop ADwin processes, zero both DAC outputs, clear all relays, and release manual output ownership."
+        )
+        self._btn_recover_outputs.setAccessibleName(
+            "Recover ADwin outputs off, zero DACs and clear relays"
+        )
+        self._btn_recover_outputs.clicked.connect(self._all_relays_off)
+        self._booted_widgets.append(self._btn_recover_outputs)
+        lay.addWidget(self._btn_recover_outputs)
+
+        return strip
 
     # ── Card helpers ─────────────────────────────────────────────────────────
     @staticmethod
     def _card(title: str) -> tuple[QtWidgets.QFrame, QtWidgets.QVBoxLayout]:
         frame = QtWidgets.QFrame()
         frame.setObjectName("card")
-        apply_glass_shadow(frame, blur=28, offset_y=7, alpha=32)
+        apply_glass_shadow(frame, blur=22, offset_y=5, alpha=26)
         layout = QtWidgets.QVBoxLayout(frame)
-        layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(7)
+        layout.setContentsMargins(11, 8, 11, 9)
+        layout.setSpacing(5)
         lbl = QtWidgets.QLabel(title)
         lbl.setObjectName("cardTitle")
         layout.addWidget(lbl)
@@ -920,14 +1142,19 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
 
         # Board number
         row_b = QtWidgets.QHBoxLayout()
-        row_b.addWidget(QtWidgets.QLabel("Board #:"))
+        row_b.setSpacing(6)
+        lbl_board = QtWidgets.QLabel("Board #:")
+        lbl_board.setObjectName("fieldLabel")
+        row_b.addWidget(lbl_board)
         self._spin_board = QtWidgets.QSpinBox()
         self._spin_board.setRange(1, 10)
         self._spin_board.setValue(self._cfg.board_num)
-        self._spin_board.setMaximumWidth(44)
-        self._spin_board.setToolTip("ADwin device number — almost always 1")
+        self._spin_board.setFixedWidth(64)
+        self._spin_board.setToolTip("ADwin device number (1–10; almost always 1)")
+        self._spin_board.setAccessibleName("ADwin board number, 1 to 10")
+        lbl_board.setBuddy(self._spin_board)
         row_b.addWidget(self._spin_board)
-        row_b.addStretch()
+        row_b.addStretch(1)
         layout.addLayout(row_b)
 
         # BTL file — single path that identifies both the folder and the firmware file
@@ -937,62 +1164,77 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             str(Path(self._cfg.bin_folder) / self._cfg.boot_file)
             if self._cfg.bin_folder else default_btl
         )
-        layout.addWidget(QtWidgets.QLabel("BTL firmware file:"))
+        lbl_btl = QtWidgets.QLabel("BTL firmware file:")
+        lbl_btl.setObjectName("fieldLabel")
+        layout.addWidget(lbl_btl)
         row_btl = QtWidgets.QHBoxLayout()
+        row_btl.setSpacing(6)
         self._edit_btl = QtWidgets.QLineEdit(stored)
-        self._edit_btl.setMinimumWidth(120)
+        self._edit_btl.setMinimumWidth(110)
         self._edit_btl.setPlaceholderText(
             default_btl if default_btl else "e.g. C:\\ADwin\\BTL\\ADwin9.btl"
         )
         self._edit_btl.setToolTip(
             "Full path to the ADwin firmware boot file (.btl).\n"
-            "Typically  C:\\ADwin\\BTL\\ADwin9.btl"
+            "Typically C:\\ADwin\\BTL\\ADwin9.btl"
         )
+        self._edit_btl.setAccessibleName("ADwin BTL firmware file path")
+        lbl_btl.setBuddy(self._edit_btl)
         row_btl.addWidget(self._edit_btl, 1)
-        btn_browse_btl = QtWidgets.QPushButton("Browse…")
-        btn_browse_btl.clicked.connect(self._browse_btl)
-        row_btl.addWidget(btn_browse_btl)
+        self._btn_browse_btl = QtWidgets.QPushButton("Browse…")
+        self._btn_browse_btl.setObjectName("compactBtn")
+        self._btn_browse_btl.setAccessibleName("Browse for ADwin BTL firmware file")
+        self._btn_browse_btl.clicked.connect(self._browse_btl)
+        row_btl.addWidget(self._btn_browse_btl)
         layout.addLayout(row_btl)
-
-        # Boot button + status
-        row_boot = QtWidgets.QHBoxLayout()
-        self._btn_boot = QtWidgets.QPushButton("Connect / Boot")
-        self._btn_boot.setToolTip(
-            "Probe the configured board without changing outputs.\n"
-            "Select Force reboot to explicitly boot the configured firmware and verify outputs off."
-        )
-        self._btn_boot.clicked.connect(self._boot_board)
-        row_boot.addWidget(self._btn_boot)
-        self._lbl_boot_status = QtWidgets.QLabel()
-        self._lbl_boot_status.setSizePolicy(QtWidgets.QSizePolicy.Policy.Maximum, QtWidgets.QSizePolicy.Policy.Fixed)
-        set_status_chip(self._lbl_boot_status, "Not connected")
-        row_boot.addWidget(self._lbl_boot_status)
-        row_boot.addStretch()
-        layout.addLayout(row_boot)
 
         self._chk_force_reboot = QtWidgets.QCheckBox("Force reboot (reflash firmware)")
         self._chk_force_reboot.setToolTip(
             "Always call ADboot even if the board is already running.\n"
             "Only needed after a firmware upgrade or a hardware reset."
         )
+        self._chk_force_reboot.setAccessibleName("Force reboot and reflash ADwin firmware")
         layout.addWidget(self._chk_force_reboot)
 
-        # Self-test button
+        # Boot + Self-test action row
+        row_actions = QtWidgets.QHBoxLayout()
+        row_actions.setSpacing(6)
+        self._btn_boot = QtWidgets.QPushButton("Connect / Boot")
+        self._btn_boot.setObjectName("accent")
+        self._btn_boot.setToolTip(
+            "Probe the configured board without changing outputs.\n"
+            "Select Force reboot to explicitly boot the configured firmware and verify outputs off."
+        )
+        self._btn_boot.setAccessibleName("Connect or boot ADwin board")
+        self._btn_boot.clicked.connect(self._boot_board)
+        row_actions.addWidget(self._btn_boot, 1)
+
         self._btn_selftest = QtWidgets.QPushButton("Run Self-Test")
+        self._btn_selftest.setObjectName("compactBtn")
         self._btn_selftest.setToolTip(
             "Runs automated hardware verification tests.\n"
             "Requires: board booted + DAC→ADC loopback cable."
         )
+        self._btn_selftest.setAccessibleName("Run ADwin hardware self-test")
         self._btn_selftest.clicked.connect(self._run_selftest)
         self._booted_widgets.append(self._btn_selftest)
-        layout.addWidget(self._btn_selftest)
+        row_actions.addWidget(self._btn_selftest, 1)
+        layout.addLayout(row_actions)
+
+        # Connection status chip
+        self._lbl_boot_status = QtWidgets.QLabel()
+        self._lbl_boot_status.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed
+        )
+        set_status_chip(self._lbl_boot_status, "Not connected")
+        layout.addWidget(self._lbl_boot_status)
         layout.addStretch(1)
 
         return frame
 
     # ── Relay card ───────────────────────────────────────────────────────────
     def _build_relay_card(self) -> QtWidgets.QFrame:
-        frame, layout = self._card("Relay Test  (Digital Outputs)")
+        frame, layout = self._card("Relay Test (Digital Outputs)")
 
         info = QtWidgets.QLabel(
             "Boot the board, then toggle relays below.\n"
@@ -1004,14 +1246,14 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
 
         # 6 toggle buttons (bits 0–5)
         grid = QtWidgets.QGridLayout()
-        grid.setSpacing(5)
+        grid.setSpacing(4)
         self._relay_btns: list[QtWidgets.QPushButton] = []
         for bit in range(6):
             btn = QtWidgets.QPushButton()
             btn.setCheckable(True)
             btn.setChecked(False)
             btn.setToolTip(f"Toggle digital output bit {bit}")
-            btn.setMinimumHeight(42)
+            btn.setMinimumHeight(33)
             btn.setObjectName("relayToggle")
             btn.toggled.connect(lambda checked, b=bit: self._relay_toggled(b, checked))
             self._relay_btns.append(btn)
@@ -1020,22 +1262,12 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             self._update_relay_button(bit)
         layout.addLayout(grid)
 
-        # Raw word, then the read/recover actions on their own row so they never clip
-        self._lbl_digout = QtWidgets.QLabel("Digout: 0x00")
-        self._lbl_digout.setObjectName("mono")
-        layout.addWidget(self._lbl_digout)
-        row = QtWidgets.QHBoxLayout()
-        btn_read_dig = QtWidgets.QPushButton("Read State")
-        btn_read_dig.clicked.connect(self._read_digout)
-        self._booted_widgets.append(btn_read_dig)
-        row.addWidget(btn_read_dig)
-        btn_all_off = QtWidgets.QPushButton("Recover Outputs Off")
-        self._btn_recover_outputs = btn_all_off
-        btn_all_off.setObjectName("danger")
-        btn_all_off.clicked.connect(self._all_relays_off)
-        self._booted_widgets.append(btn_all_off)
-        row.addWidget(btn_all_off)
-        layout.addLayout(row)
+        self._btn_read_dig = QtWidgets.QPushButton("Read State")
+        self._btn_read_dig.setObjectName("compactBtn")
+        self._btn_read_dig.setAccessibleName("Read digital output relay state")
+        self._btn_read_dig.clicked.connect(self._read_digout)
+        self._booted_widgets.append(self._btn_read_dig)
+        layout.addWidget(self._btn_read_dig, alignment=QtCore.Qt.AlignRight)
 
         return frame
 
@@ -1044,38 +1276,43 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         frame, layout = self._card("Device # Diagnostics")
 
         info = QtWidgets.QLabel(
-            "Scans candidate ADwin device numbers using the DLL only. "
-            "A valid device number should report no ADwin error.\n"
-            "Important: ADTest_Version can return a nonzero raw value even when the DLL "
-            "still says the device number is unknown."
+            "Scans candidate ADwin device numbers (1–10) using the DLL only. "
+            "Valid devices report no ADwin error (ADTest_Version alone can return nonzero on unknown devices)."
         )
         info.setWordWrap(True)
         info.setObjectName("hint")
         layout.addWidget(info)
 
         row = QtWidgets.QHBoxLayout()
+        row.setSpacing(6)
         self._btn_diag_scan = QtWidgets.QPushButton("Scan 1–10")
+        self._btn_diag_scan.setObjectName("compactBtn")
+        self._btn_diag_scan.setAccessibleName("Scan ADwin device numbers 1 through 10")
         self._btn_diag_scan.clicked.connect(self._scan_device_numbers)
         row.addWidget(self._btn_diag_scan)
 
         self._btn_diag_apply = QtWidgets.QPushButton("Use Selected #")
+        self._btn_diag_apply.setObjectName("compactBtn")
         self._btn_diag_apply.setEnabled(False)
+        self._btn_diag_apply.setAccessibleName("Apply selected ADwin device number")
         self._btn_diag_apply.clicked.connect(self._apply_selected_device_number)
         row.addWidget(self._btn_diag_apply)
-        row.addStretch()
+        row.addStretch(1)
 
         self._lbl_diag_summary = QtWidgets.QLabel("No scan run yet.")
         self._lbl_diag_summary.setObjectName("hint")
+        self._lbl_diag_summary.setAccessibleName("Device number scan summary")
         row.addWidget(self._lbl_diag_summary)
         layout.addLayout(row)
 
         self._tbl_diag = QtWidgets.QTableWidget(0, 5)
+        self._tbl_diag.setAccessibleName("ADwin device number diagnostic scan table")
         self._tbl_diag.setHorizontalHeaderLabels(["Dev #", "Test", "DigOut", "Status", "Detail"])
         self._tbl_diag.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
         self._tbl_diag.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
         self._tbl_diag.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         self._tbl_diag.setAlternatingRowColors(True)
-        self._tbl_diag.setMinimumHeight(150)
+        self._tbl_diag.setMinimumHeight(140)
         self._tbl_diag.verticalHeader().setVisible(False)
         self._tbl_diag.horizontalHeader().setStretchLastSection(True)
         self._tbl_diag.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
@@ -1094,59 +1331,85 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
 
         note = QtWidgets.QLabel(
             "No process file required — works immediately after board boot.\n"
-            "DAC = digital-to-analog output. Write channel 1–2 within -10 V to +10 V.\n"
-            "ADC = analog-to-digital input. Read channel 1–16 within roughly -10 V to +10 V. "
             "Manual outputs remain owned until Recover Outputs Off verifies cleanup."
         )
         note.setObjectName("hint")
         note.setWordWrap(True)
         layout.addWidget(note)
 
-        # DAC row
-        dac_row = QtWidgets.QHBoxLayout()
-        dac_row.addWidget(QtWidgets.QLabel("DAC:"))
+        grid = QtWidgets.QGridLayout()
+        grid.setContentsMargins(0, 1, 0, 0)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(5)
+
+        # Row 0: Direct DAC write
+        lbl_dac_ch = QtWidgets.QLabel("DAC Ch:")
+        lbl_dac_ch.setObjectName("fieldLabel")
         self._spin_dac_direct = QtWidgets.QSpinBox()
         self._spin_dac_direct.setRange(1, 2)
         self._spin_dac_direct.setValue(self._cfg.dac_chan_direct)
-        self._spin_dac_direct.setFixedWidth(42)
-        dac_row.addWidget(self._spin_dac_direct)
-        dac_row.addWidget(QtWidgets.QLabel("V:"))
+        self._spin_dac_direct.setFixedWidth(64)
+        self._spin_dac_direct.setAccessibleName("Direct DAC channel, 1 to 2")
+        self._spin_dac_direct.setToolTip("DAC output channel (1–2)")
+        lbl_dac_ch.setBuddy(self._spin_dac_direct)
+
+        lbl_dac_v = QtWidgets.QLabel("Output (V):")
+        lbl_dac_v.setObjectName("fieldLabel")
         self._spin_dac_v = QtWidgets.QDoubleSpinBox()
         self._spin_dac_v.setRange(-10.0, 10.0)
         self._spin_dac_v.setDecimals(3)
         self._spin_dac_v.setSingleStep(0.1)
-        self._spin_dac_v.setFixedWidth(80)
-        dac_row.addWidget(self._spin_dac_v)
-        btn_write_dac = QtWidgets.QPushButton("Write DAC")
-        btn_write_dac.setMinimumWidth(82)
-        btn_write_dac.clicked.connect(self._write_dac)
-        self._booted_widgets.append(btn_write_dac)
-        dac_row.addWidget(btn_write_dac)
-        dac_row.addStretch()
-        layout.addLayout(dac_row)
+        self._spin_dac_v.setFixedWidth(120)
+        self._spin_dac_v.setAccessibleName("Direct DAC output voltage in volts, minus 10 to plus 10")
+        self._spin_dac_v.setToolTip("DAC output setpoint in volts (−10.000 V to +10.000 V)")
+        lbl_dac_v.setBuddy(self._spin_dac_v)
 
-        # ADC row
-        adc_row = QtWidgets.QHBoxLayout()
-        adc_row.addWidget(QtWidgets.QLabel("ADC:"))
+        lbl_dac_range = QtWidgets.QLabel("±10 V")
+        lbl_dac_range.setObjectName("rangeHint")
+
+        self._btn_write_dac = QtWidgets.QPushButton("Write DAC")
+        self._btn_write_dac.setObjectName("compactBtn")
+        self._btn_write_dac.setMinimumWidth(94)
+        self._btn_write_dac.setAccessibleName("Write direct DAC output voltage")
+        self._btn_write_dac.clicked.connect(self._write_dac)
+        self._booted_widgets.append(self._btn_write_dac)
+
+        grid.addWidget(lbl_dac_ch, 0, 0)
+        grid.addWidget(self._spin_dac_direct, 0, 1)
+        grid.addWidget(lbl_dac_v, 0, 2)
+        grid.addWidget(self._spin_dac_v, 0, 3)
+        grid.addWidget(lbl_dac_range, 0, 4)
+        grid.addWidget(self._btn_write_dac, 0, 6)
+
+        # Row 1: Direct ADC read
+        lbl_adc_ch = QtWidgets.QLabel("ADC Ch:")
+        lbl_adc_ch.setObjectName("fieldLabel")
         self._spin_adc_direct = QtWidgets.QSpinBox()
         self._spin_adc_direct.setRange(1, 16)
         self._spin_adc_direct.setValue(self._cfg.adc_chan_direct)
-        self._spin_adc_direct.setFixedWidth(42)
-        adc_row.addWidget(self._spin_adc_direct)
-        btn_read_adc = QtWidgets.QPushButton("Read")
-        btn_read_adc.clicked.connect(self._read_adc)
-        self._booted_widgets.append(btn_read_adc)
-        adc_row.addWidget(btn_read_adc)
-        self._lbl_adc_result = QtWidgets.QLabel("—  V")
-        self._lbl_adc_result.setObjectName("valuePill")
-        self._lbl_adc_result.setMinimumWidth(90)
-        adc_row.addWidget(self._lbl_adc_result)
-        adc_row.addStretch()
-        layout.addLayout(adc_row)
+        self._spin_adc_direct.setFixedWidth(64)
+        self._spin_adc_direct.setAccessibleName("Direct ADC channel, 1 to 16")
+        self._spin_adc_direct.setToolTip("ADC input channel (1–16)")
+        lbl_adc_ch.setBuddy(self._spin_adc_direct)
+
+        lbl_adc_range = QtWidgets.QLabel("Approx. ±10 V")
+        lbl_adc_range.setObjectName("rangeHint")
+
+        self._btn_read_adc = QtWidgets.QPushButton("Read ADC")
+        self._btn_read_adc.setObjectName("compactBtn")
+        self._btn_read_adc.setMinimumWidth(94)
+        self._btn_read_adc.setAccessibleName("Read direct ADC input voltage")
+        self._btn_read_adc.clicked.connect(self._read_adc)
+        self._booted_widgets.append(self._btn_read_adc)
+
+        grid.addWidget(lbl_adc_ch, 1, 0)
+        grid.addWidget(self._spin_adc_direct, 1, 1)
+        grid.addWidget(lbl_adc_range, 1, 2, 1, 3)
+        grid.addWidget(self._btn_read_adc, 1, 6)
+        grid.setColumnStretch(5, 1)
+        layout.addLayout(grid)
 
         return frame
-
-
 
     # ── Signal generation card ───────────────────────────────────────────────
     def _build_siggen_card(self) -> QtWidgets.QFrame:
@@ -1157,18 +1420,20 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             "Connect DAC output → ADC input with a short BNC cable only."
         )
         warn.setWordWrap(True)
+        warn.setAccessibleName("Sine loopback safety warning")
         set_status_chip(warn, warn.text(), "warning")
         layout.addWidget(warn)
 
-        # Horizontal split: waveform parameters on the left, channels+run on the right
+        # Horizontal split: waveform parameters on the left, channels + run on the right
         content_row = QtWidgets.QHBoxLayout()
         content_row.setSpacing(14)
-        content_row.setContentsMargins(0, 0, 0, 0)
+        content_row.setContentsMargins(0, 2, 0, 0)
 
-        # ── Left: waveform parameters (form layout) ────────────────────────
+        # ── Left: waveform parameters (form layout with readable units) ────
         left_form = QtWidgets.QFormLayout()
-        left_form.setSpacing(3)
+        left_form.setSpacing(4)
         left_form.setContentsMargins(0, 0, 0, 0)
+        left_form.setLabelAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
         left_form.setFieldGrowthPolicy(QtWidgets.QFormLayout.ExpandingFieldsGrow)
 
         self._spin_freq = QtWidgets.QDoubleSpinBox()
@@ -1177,6 +1442,8 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._spin_freq.setSingleStep(0.5)
         self._spin_freq.setValue(self._cfg.sig_freq)
         self._spin_freq.setSuffix(" Hz")
+        self._spin_freq.setMinimumWidth(108)
+        self._spin_freq.setAccessibleName("Sine loopback frequency in hertz, 0.1 to 10000")
         left_form.addRow("Frequency:", self._spin_freq)
 
         self._spin_amp = QtWidgets.QDoubleSpinBox()
@@ -1184,6 +1451,8 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._spin_amp.setDecimals(3)
         self._spin_amp.setValue(self._cfg.sig_amp)
         self._spin_amp.setSuffix(" V")
+        self._spin_amp.setMinimumWidth(108)
+        self._spin_amp.setAccessibleName("Sine loopback amplitude in volts, 0.001 to 9.999")
         left_form.addRow("Amplitude:", self._spin_amp)
 
         self._spin_dur = QtWidgets.QDoubleSpinBox()
@@ -1191,6 +1460,8 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._spin_dur.setDecimals(1)
         self._spin_dur.setValue(self._cfg.sig_duration)
         self._spin_dur.setSuffix(" s")
+        self._spin_dur.setMinimumWidth(108)
+        self._spin_dur.setAccessibleName("Sine loopback duration in seconds, 0.1 to 3600")
         left_form.addRow("Duration:", self._spin_dur)
 
         self._spin_iorate = QtWidgets.QDoubleSpinBox()
@@ -1199,87 +1470,90 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._spin_iorate.setSingleStep(100.0)
         self._spin_iorate.setValue(self._cfg.sig_io_rate)
         self._spin_iorate.setSuffix(" Hz")
+        self._spin_iorate.setMinimumWidth(108)
+        self._spin_iorate.setAccessibleName("ADwin IO rate in hertz, 1 to 50000")
         left_form.addRow("IO Rate:", self._spin_iorate)
+
+        content_row.addLayout(left_form, 1)
+
+        # ── Right: channels, sampling readout, run control & status ────────
+        right_vlay = QtWidgets.QVBoxLayout()
+        right_vlay.setSpacing(5)
+        right_vlay.setContentsMargins(0, 0, 0, 0)
+
+        ch_row = QtWidgets.QHBoxLayout()
+        ch_row.setSpacing(5)
+        lbl_dac_s = QtWidgets.QLabel("DAC Ch:")
+        lbl_dac_s.setObjectName("fieldLabel")
+        ch_row.addWidget(lbl_dac_s)
+        self._spin_dac_sig = QtWidgets.QSpinBox()
+        self._spin_dac_sig.setRange(1, 2)
+        self._spin_dac_sig.setValue(self._cfg.dac_chan_sig)
+        self._spin_dac_sig.setFixedWidth(62)
+        self._spin_dac_sig.setAccessibleName("Sine loopback DAC channel, 1 to 2")
+        lbl_dac_s.setBuddy(self._spin_dac_sig)
+        ch_row.addWidget(self._spin_dac_sig)
+        ch_row.addSpacing(4)
+        lbl_adc_s = QtWidgets.QLabel("ADC Ch:")
+        lbl_adc_s.setObjectName("fieldLabel")
+        ch_row.addWidget(lbl_adc_s)
+        self._spin_adc_sig = QtWidgets.QSpinBox()
+        self._spin_adc_sig.setRange(1, 16)
+        self._spin_adc_sig.setValue(self._cfg.adc_chan_sig)
+        self._spin_adc_sig.setFixedWidth(62)
+        self._spin_adc_sig.setAccessibleName("Sine loopback ADC channel, 1 to 16")
+        lbl_adc_s.setBuddy(self._spin_adc_sig)
+        ch_row.addWidget(self._spin_adc_sig)
+        ch_row.addStretch(1)
+        right_vlay.addLayout(ch_row)
 
         self._lbl_sig_hint = QtWidgets.QLabel()
         self._lbl_sig_hint.setWordWrap(True)
         self._lbl_sig_hint.setObjectName("hint")
-        left_form.addRow("Sampling:", self._lbl_sig_hint)
+        self._lbl_sig_hint.setAccessibleName("Sine loopback sampling density assessment")
+        right_vlay.addWidget(self._lbl_sig_hint)
 
         self._spin_freq.valueChanged.connect(self._update_sig_hint)
         self._spin_iorate.valueChanged.connect(self._update_sig_hint)
         self._update_sig_hint()
 
-        content_row.addLayout(left_form, 1)
-
-        # ── Right: channel selection + run controls ────────────────────────
-        right_vlay = QtWidgets.QVBoxLayout()
-        right_vlay.setSpacing(4)
-        right_vlay.setContentsMargins(0, 0, 0, 0)
-
-        ch_row = QtWidgets.QHBoxLayout()
-        ch_row.addWidget(QtWidgets.QLabel("DAC Ch:"))
-        self._spin_dac_sig = QtWidgets.QSpinBox()
-        self._spin_dac_sig.setRange(1, 2)
-        self._spin_dac_sig.setValue(self._cfg.dac_chan_sig)
-        self._spin_dac_sig.setMaximumWidth(44)
-        ch_row.addWidget(self._spin_dac_sig)
-        ch_row.addSpacing(8)
-        ch_row.addWidget(QtWidgets.QLabel("ADC Ch:"))
-        self._spin_adc_sig = QtWidgets.QSpinBox()
-        self._spin_adc_sig.setRange(1, 16)
-        self._spin_adc_sig.setValue(self._cfg.adc_chan_sig)
-        self._spin_adc_sig.setMaximumWidth(44)
-        ch_row.addWidget(self._spin_adc_sig)
-        ch_row.addStretch()
-        right_vlay.addLayout(ch_row)
-
         self._btn_run_sig = QtWidgets.QPushButton("▶  Run Sine Loopback")
         self._btn_run_sig.setObjectName("accent")
+        self._btn_run_sig.setAccessibleName("Run ADwin sine loopback capture")
         self._btn_run_sig.clicked.connect(self._run_sig)
         self._booted_widgets.append(self._btn_run_sig)
         right_vlay.addWidget(self._btn_run_sig)
 
-        self._btn_stop_sig = QtWidgets.QPushButton("■  Stop")
-        self._btn_stop_sig.setEnabled(False)
-        self._btn_stop_sig.clicked.connect(self._stop_sig)
-        right_vlay.addWidget(self._btn_stop_sig)
-
         self._lbl_sig_status = QtWidgets.QLabel("Idle")
         self._lbl_sig_status.setObjectName("hint")
+        self._lbl_sig_status.setWordWrap(True)
+        self._lbl_sig_status.setAccessibleName("Sine loopback status")
         right_vlay.addWidget(self._lbl_sig_status)
-        right_vlay.addStretch()
+        right_vlay.addStretch(1)
 
         content_row.addLayout(right_vlay, 1)
         layout.addLayout(content_row)
 
         return frame
 
-    # ── Self-test results panel ──────────────────────────────────────────────
-    def _build_selftest_panel(self) -> QtWidgets.QFrame:
-        frame, layout = self._card("Hardware Self-Test Results")
+    # ── Bottom-right Diagnostics & Activity tabs card ────────────────────────
+    def _build_diagnostics_tabs_panel(self) -> QtWidgets.QFrame:
+        frame = QtWidgets.QFrame()
+        frame.setObjectName("card")
+        apply_glass_shadow(frame, blur=24, offset_y=6, alpha=28)
+        layout = QtWidgets.QVBoxLayout(frame)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(6)
 
-        # Summary label (pass/fail counts)
-        self._lbl_selftest_summary = QtWidgets.QLabel(
-            "Not run yet — click 'Run Self-Test' in Board Config after booting."
-        )
-        self._lbl_selftest_summary.setWordWrap(True)
-        set_status_chip(self._lbl_selftest_summary, self._lbl_selftest_summary.text())
-        layout.addWidget(self._lbl_selftest_summary)
+        self._diag_tabs = QtWidgets.QTabWidget()
+        self._diag_tabs.setObjectName("diagTabs")
+        self._diag_tabs.setAccessibleName("Activity console and self-test results")
 
-        # Per-step result list
-        self._selftest_list = QtWidgets.QListWidget()
-        self._selftest_list.setMinimumHeight(60)
-        self._selftest_list.setSizePolicy(
-            QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding
-        )
-        self._selftest_list.setFont(QtGui.QFont("Consolas", 9))
-        layout.addWidget(self._selftest_list, 1)
-        return frame
-
-    # ── Console card ─────────────────────────────────────────────────────────
-    def _build_console_card(self) -> QtWidgets.QFrame:
-        frame, layout = self._card("Console")
+        # Tab 0: Console Log
+        console_tab = QtWidgets.QWidget()
+        console_lay = QtWidgets.QVBoxLayout(console_tab)
+        console_lay.setContentsMargins(0, 6, 0, 0)
+        console_lay.setSpacing(5)
         self._console = QtWidgets.QPlainTextEdit()
         self._console.setReadOnly(True)
         self._console.setMinimumHeight(80)
@@ -1287,63 +1561,113 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding
         )
         self._console.setObjectName("console")
-        layout.addWidget(self._console, 1)
-        btn_clear = QtWidgets.QPushButton("Clear Console")
-        btn_clear.clicked.connect(self._console.clear)
-        layout.addWidget(btn_clear, alignment=QtCore.Qt.AlignRight)
+        self._console.setPlaceholderText(
+            "Timestamped ADwin driver, relay, direct DAC/ADC, self-test, and loopback events will appear here."
+        )
+        self._console.setAccessibleName("ADwin activity console log")
+        console_lay.addWidget(self._console, 1)
+        console_footer = QtWidgets.QHBoxLayout()
+        console_hint = QtWidgets.QLabel("Timestamped driver, relay, DAC/ADC, and capture events.")
+        console_hint.setObjectName("hint")
+        console_footer.addWidget(console_hint, 1)
+        self._btn_clear_console = QtWidgets.QPushButton("Clear Console")
+        self._btn_clear_console.setObjectName("compactBtn")
+        self._btn_clear_console.setAccessibleName("Clear console log")
+        self._btn_clear_console.clicked.connect(self._console.clear)
+        console_footer.addWidget(self._btn_clear_console)
+        console_lay.addLayout(console_footer)
+        self._diag_tabs.addTab(console_tab, "Console Log")
+
+        # Tab 1: Hardware Self-Test Results
+        selftest_tab = QtWidgets.QWidget()
+        selftest_lay = QtWidgets.QVBoxLayout(selftest_tab)
+        selftest_lay.setContentsMargins(0, 6, 0, 0)
+        selftest_lay.setSpacing(5)
+        self._lbl_selftest_summary = QtWidgets.QLabel()
+        self._lbl_selftest_summary.setWordWrap(True)
+        self._lbl_selftest_summary.setAccessibleName("Hardware self-test summary")
+        set_status_chip(self._lbl_selftest_summary, "Not run yet — click Run Self-Test in Board Configuration after booting.")
+        selftest_lay.addWidget(self._lbl_selftest_summary)
+        self._selftest_list = QtWidgets.QListWidget()
+        self._selftest_list.setMinimumHeight(60)
+        self._selftest_list.setSizePolicy(
+            QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding
+        )
+        self._selftest_list.setFont(QtGui.QFont("Consolas", 9))
+        self._selftest_list.setAccessibleName("Hardware self-test step results")
+        selftest_lay.addWidget(self._selftest_list, 1)
+        self._diag_tabs.addTab(selftest_tab, "Hardware Self-Test Results")
+
+        layout.addWidget(self._diag_tabs, 1)
         return frame
 
     # ── Plot panel ───────────────────────────────────────────────────────────
     def _build_plot_panel(self) -> QtWidgets.QWidget:
         frame = QtWidgets.QFrame()
         frame.setObjectName("card")
-        apply_glass_shadow(frame, blur=28, offset_y=7, alpha=32)
+        apply_glass_shadow(frame, blur=24, offset_y=6, alpha=28)
         vlay = QtWidgets.QVBoxLayout(frame)
-        vlay.setContentsMargins(14, 12, 14, 12)
+        vlay.setContentsMargins(12, 10, 12, 10)
         vlay.setSpacing(6)
 
         title_row = QtWidgets.QHBoxLayout()
+        title_row.setSpacing(6)
         plot_title = QtWidgets.QLabel("Loopback Signal Plot")
         plot_title.setObjectName("cardTitle")
         title_row.addWidget(plot_title)
-        title_row.addStretch()
-        btn_save_plot = QtWidgets.QPushButton("Save Plot")
-        btn_save_plot.setMinimumWidth(90)
-        btn_save_plot.clicked.connect(self._save_plot_image)
-        title_row.addWidget(btn_save_plot)
-        btn_save_csv = QtWidgets.QPushButton("Save CSV")
-        btn_save_csv.setMinimumWidth(90)
-        btn_save_csv.clicked.connect(self._save_plot_csv)
-        title_row.addWidget(btn_save_csv)
-        btn_clear_plot = QtWidgets.QPushButton("Clear Plot")
-        btn_clear_plot.setMinimumWidth(90)
-        btn_clear_plot.clicked.connect(self._clear_plot)
-        title_row.addWidget(btn_clear_plot)
+        title_row.addStretch(1)
+        self._btn_save_plot = QtWidgets.QPushButton("Save Plot")
+        self._btn_save_plot.setObjectName("compactBtn")
+        self._btn_save_plot.setMinimumWidth(84)
+        self._btn_save_plot.setAccessibleName("Save loopback plot image")
+        self._btn_save_plot.clicked.connect(self._save_plot_image)
+        title_row.addWidget(self._btn_save_plot)
+        self._btn_save_csv = QtWidgets.QPushButton("Save CSV")
+        self._btn_save_csv.setObjectName("compactBtn")
+        self._btn_save_csv.setMinimumWidth(84)
+        self._btn_save_csv.setAccessibleName("Save loopback samples as CSV")
+        self._btn_save_csv.clicked.connect(self._save_plot_csv)
+        title_row.addWidget(self._btn_save_csv)
+        self._btn_clear_plot = QtWidgets.QPushButton("Clear Plot")
+        self._btn_clear_plot.setObjectName("compactBtn")
+        self._btn_clear_plot.setMinimumWidth(84)
+        self._btn_clear_plot.setAccessibleName("Clear loopback plot and reset axes")
+        self._btn_clear_plot.clicked.connect(self._clear_plot)
+        title_row.addWidget(self._btn_clear_plot)
         vlay.addLayout(title_row)
 
         help_lbl = QtWidgets.QLabel(
-            "Left-drag to draw a zoom box. Double-click anywhere in the plot to auto-rescale. "
-            "Save Plot writes the current chart image, Save CSV writes time/DAC/ADC samples, and "
-            "Clear Plot resets the view to the default time/voltage window."
+            "Left-drag to zoom box · Double-click plot to auto-rescale · "
+            "Maroon = DAC output (V), Teal = ADC input (V)."
         )
         help_lbl.setWordWrap(True)
         help_lbl.setObjectName("hint")
         vlay.addWidget(help_lbl)
 
+        plot_frame = QtWidgets.QFrame()
+        plot_frame.setObjectName("plotContainer")
+        plot_frame_lay = QtWidgets.QVBoxLayout(plot_frame)
+        plot_frame_lay.setContentsMargins(4, 4, 4, 4)
+
         pg.setConfigOptions(antialias=True)
         self._plot = pg.PlotWidget()
+        self._plot.setAccessibleName("Loopback signal waveform plot")
+        self._plot.setAccessibleDescription(
+            "Time in seconds on horizontal axis versus DAC output and ADC input voltage in volts on vertical axis."
+        )
         style_glass_plot(self._plot)
-        self._plot.setLabel("bottom", "Time", units="s")
-        self._plot.setLabel("left", "Voltage", units="V")
-        self._plot.addLegend(offset=(10, 10))
+        self._plot.setLabel("bottom", "Time", units="s", color=GLASS.ink)
+        self._plot.setLabel("left", "Voltage", units="V", color=GLASS.ink)
+        self._plot.addLegend(offset=(10, 10), labelTextColor=GLASS.ink)
         self._plot.setMouseEnabled(x=True, y=True)
         self._plot.getViewBox().setMouseMode(pg.ViewBox.RectMode)
         self._plot.scene().sigMouseClicked.connect(self._on_plot_mouse_clicked)
 
-        self._curve_dac = self._plot.plot(pen=pg.mkPen(GLASS.maroon, width=2), name="DAC out")
-        self._curve_adc = self._plot.plot(pen=pg.mkPen(GLASS.teal, width=2), name="ADC in")
+        self._curve_dac = self._plot.plot(pen=pg.mkPen(GLASS.maroon, width=2), name="DAC out (V)")
+        self._curve_adc = self._plot.plot(pen=pg.mkPen(GLASS.teal, width=2), name="ADC in (V)")
 
-        vlay.addWidget(self._plot)
+        plot_frame_lay.addWidget(self._plot)
+        vlay.addWidget(plot_frame, 1)
         self._reset_plot_view()
         return frame
 
@@ -1436,7 +1760,9 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         btn = self._relay_btns[bit]
         label = self._cfg.bit_labels.get(str(bit), f"Bit {bit}")
         is_on = btn.isChecked()
-        btn.setText(f"{label}\n{'ON' if is_on else 'OFF'}")
+        state = "ON" if is_on else "OFF"
+        btn.setText(f"{label}\n{state}")
+        btn.setAccessibleName(f"Relay bit {bit}: {label}, {state}")
 
     def _refresh_relay_buttons(self) -> None:
         for bit in range(len(self._relay_btns)):
@@ -1448,14 +1774,14 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         points_per_cycle = io_rate / freq
         if points_per_cycle >= 40:
             quality = "smooth"
-            color = "#2e8b57"
+            color = "#14532d"
         elif points_per_cycle >= 20:
             quality = "usable"
             color = "#9a6700"
         else:
             quality = "jagged"
             color = "#b91c1c"
-        self._lbl_sig_hint.setStyleSheet(f"color: {color};")
+        self._lbl_sig_hint.setStyleSheet(f"color: {color}; font-weight: 600;")
         self._lbl_sig_hint.setText(
             f"{points_per_cycle:.1f} samples/cycle ({quality}). This uses the ADwin-side process, "
             f"so the requested IO rate is board-timed rather than host-polled. Aim for at least 20, "
