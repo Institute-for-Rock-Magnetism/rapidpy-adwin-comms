@@ -1941,6 +1941,9 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
 # Entry point
 # ---------------------------------------------------------------------------
 def main() -> int:
+    from rapidpy_common.af_history import start_history_writer
+
+    start_history_writer()
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
     apply_window_bounds_guard(app)
     apply_glassmorphism_theme(app)
