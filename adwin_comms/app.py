@@ -294,8 +294,8 @@ def _split_btl_path(
 
 
 def _default_process_file() -> str:
-    candidate = Path(__file__).resolve().parents[3] / "VB6" / "ADwin" / "sineout.T91"
-    return str(candidate) if candidate.is_file() else ""
+    from rapidpy_common.adwin_af import default_sineout_process_file
+    return default_sineout_process_file()
 
 
 # ---------------------------------------------------------------------------
