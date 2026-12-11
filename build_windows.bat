@@ -4,7 +4,9 @@ set "APP_DIR=%~dp0"
 set "REPO_ROOT=%~dp0..\.."
 cd /d "%APP_DIR%"
 set "VENV_PY=%REPO_ROOT%\.venv\Scripts\python.exe"
-if exist "%VENV_PY%" (
+if defined RAPIDPY_BUILD_PYTHON (
+    set "PYTHON_EXE=%RAPIDPY_BUILD_PYTHON%"
+) else if exist "%VENV_PY%" (
 	set "PYTHON_EXE=%VENV_PY%"
 ) else (
 	set "PYTHON_EXE=python"
@@ -15,3 +17,6 @@ pushd "%REPO_ROOT%"
 if %errorlevel% neq 0 exit /b %errorlevel%
 popd
 echo Build complete: %REPO_ROOT%\dist\RapidPyADWin.exe
+if "%RAPIDPY_SKIP_INSTALL%"=="1" exit /b 0
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%REPO_ROOT%\tools\install_windows_apps.ps1" -App adwin_comms
+exit /b %errorlevel%
