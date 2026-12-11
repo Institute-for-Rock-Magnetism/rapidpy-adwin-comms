@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import collections
 import csv
 import ctypes
 import json
@@ -37,6 +36,7 @@ from rapidpy_common.adwin_af import (  # noqa: E402
     find_btl_files,
 )
 from rapidpy_common.af_history import run_observed  # noqa: E402
+from rapidpy_common.dense_plot import DensePlot, TimeViewBox, nearest_sample, waveform_curve  # noqa: E402
 from rapidpy_common.glass import (  # noqa: E402
     GLASS,
     apply_glass_shadow,
@@ -760,22 +760,13 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._close_after_cleanup = False
         self._digout_state: int = 0  # tracked locally
 
-        # Rolling data buffers for plot
-        _max = 100_000
-        self._t_buf: collections.deque = collections.deque(maxlen=_max)
-        self._dac_buf: collections.deque = collections.deque(maxlen=_max)
-        self._adc_buf: collections.deque = collections.deque(maxlen=_max)
+        self._capture: AdwinDenseCaptureResult | None = None
+        self._cursor_time: float | None = None
 
         self._build_ui()
         self.history_warning.connect(self._log)
         self._restore_geometry()
         self._fit_to_screen()
-
-        # Timer to flush accumulated samples to the plot
-        self._plot_timer = QtCore.QTimer(self)
-        self._plot_timer.setInterval(50)
-        self._plot_timer.timeout.connect(self._flush_plot)
-        self._plot_timer.start()
 
         self._try_init_dll()
 
@@ -1648,7 +1639,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
     def _build_plot_panel(self) -> QtWidgets.QWidget:
         frame = QtWidgets.QFrame()
         frame.setObjectName("card")
-        apply_glass_shadow(frame, blur=24, offset_y=6, alpha=28)
+        # A graphics effect here would recomposite the whole card on every cursor move.
         vlay = QtWidgets.QVBoxLayout(frame)
         vlay.setContentsMargins(12, 10, 12, 10)
         vlay.setSpacing(6)
@@ -1659,6 +1650,17 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         plot_title.setObjectName("cardTitle")
         title_row.addWidget(plot_title)
         title_row.addStretch(1)
+        self._btn_fit_plot = QtWidgets.QPushButton("Fit")
+        self._btn_fit_plot.setObjectName("compactBtn")
+        self._btn_fit_plot.setToolTip("Fit the full loopback capture")
+        self._btn_fit_plot.clicked.connect(self._fit_loopback_plot)
+        title_row.addWidget(self._btn_fit_plot)
+        self._btn_periods = QtWidgets.QPushButton("5 Periods")
+        self._btn_periods.setObjectName("compactBtn")
+        self._btn_periods.setToolTip("Show five periods around the last hovered sample or the drive peak")
+        self._btn_periods.setEnabled(False)
+        self._btn_periods.clicked.connect(self._zoom_periods)
+        title_row.addWidget(self._btn_periods)
         self._btn_save_plot = QtWidgets.QPushButton("Save Plot")
         self._btn_save_plot.setObjectName("compactBtn")
         self._btn_save_plot.setMinimumWidth(84)
@@ -1680,8 +1682,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         vlay.addLayout(title_row)
 
         help_lbl = QtWidgets.QLabel(
-            "Left-drag to zoom box · Double-click plot to auto-rescale · "
-            "Maroon = DAC output (V), Teal = ADC input (V)."
+            "Scroll to zoom · Left-drag to pan · Right-drag to select · Double-click to fit"
         )
         help_lbl.setWordWrap(True)
         help_lbl.setObjectName("hint")
@@ -1692,8 +1693,8 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         plot_frame_lay = QtWidgets.QVBoxLayout(plot_frame)
         plot_frame_lay.setContentsMargins(4, 4, 4, 4)
 
-        pg.setConfigOptions(antialias=True)
-        self._plot = pg.PlotWidget()
+        self._plot = pg.PlotWidget(viewBox=TimeViewBox())
+        self._plot.useOpenGL(False)
         self._plot.setAccessibleName("Loopback signal waveform plot")
         self._plot.setAccessibleDescription(
             "Time in seconds on horizontal axis versus DAC output and ADC input voltage in volts on vertical axis."
@@ -1701,15 +1702,60 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         style_glass_plot(self._plot)
         self._plot.setLabel("bottom", "Time", units="s", color=GLASS.ink)
         self._plot.setLabel("left", "Voltage", units="V", color=GLASS.ink)
-        self._plot.addLegend(offset=(10, 10), labelTextColor=GLASS.ink)
-        self._plot.setMouseEnabled(x=True, y=True)
-        self._plot.getViewBox().setMouseMode(pg.ViewBox.RectMode)
+        self._plot.addLegend(offset=(10, 10), labelTextColor=GLASS.ink,
+                             brush=pg.mkBrush(255, 252, 248, 235), pen=pg.mkPen(122, 2, 25, 45))
+        self._plot.getPlotItem().hideButtons()
         self._plot.scene().sigMouseClicked.connect(self._on_plot_mouse_clicked)
 
-        self._curve_dac = self._plot.plot(pen=pg.mkPen(GLASS.maroon, width=2), name="DAC out (V)")
-        self._curve_adc = self._plot.plot(pen=pg.mkPen(GLASS.teal, width=2), name="ADC in (V)")
+        self._curve_dac = waveform_curve(self._plot, pen=pg.mkPen(GLASS.maroon), name="DAC out (V)")
+        self._curve_adc = waveform_curve(self._plot, pen=pg.mkPen(GLASS.teal), name="ADC in (V)")
+        self._dense_plot = DensePlot(self._plot, auto_y=True)
+        self._dense_plot.loaded.connect(self._on_plot_loaded)
+        self._dense_plot.failed.connect(self._on_plot_failed)
 
-        plot_frame_lay.addWidget(self._plot)
+        cross_pen = pg.mkPen(GLASS.muted, style=QtCore.Qt.PenStyle.DashLine)
+        self._cursor_line = pg.InfiniteLine(angle=90, pen=cross_pen)
+        self._cursor_voltage = pg.InfiniteLine(angle=0, pen=cross_pen)
+        for line in (self._cursor_line, self._cursor_voltage):
+            self._plot.addItem(line, ignoreBounds=True)
+            line.hide()
+        self._mouse_proxy = pg.SignalProxy(self._plot.scene().sigMouseMoved, rateLimit=60,
+                                           delay=1 / 60, slot=self._on_plot_hover, threadSafe=False)
+        self._plot.viewport().installEventFilter(self)
+
+        self._overview = pg.PlotWidget(enableMenu=False)
+        self._overview.useOpenGL(False)
+        self._overview.setAccessibleName("Full capture overview. Drag or resize the selected time range.")
+        self._overview.setFixedHeight(62)
+        style_glass_plot(self._overview)
+        self._overview.showGrid(x=False, y=False)
+        self._overview.hideAxis("left")
+        self._overview.setMouseEnabled(x=False, y=False)
+        self._overview.getPlotItem().hideButtons()
+        self._overview_curves = (
+            waveform_curve(self._overview, pen=pg.mkPen(GLASS.maroon)),
+            waveform_curve(self._overview, pen=pg.mkPen(GLASS.teal)),
+        )
+        self._overview_region = pg.LinearRegionItem(
+            brush=pg.mkBrush(253, 181, 21, 70), pen=pg.mkPen(GLASS.maroon),
+            hoverBrush=pg.mkBrush(253, 181, 21, 105), swapMode="sort",
+        )
+        self._overview_region.setZValue(5)
+        self._overview.addItem(self._overview_region, ignoreBounds=True)
+        self._overview_region.hide()
+        self._overview_region.sigRegionChanged.connect(self._on_overview_changed)
+        self._overview.scene().sigMouseClicked.connect(self._on_overview_clicked)
+        self._dense_plot.view.sigXRangeChanged.connect(self._sync_overview)
+
+        self._plot_readout = QtWidgets.QLabel()
+        self._plot_readout.setObjectName("hint")
+        self._plot_readout.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,
+                                         QtWidgets.QSizePolicy.Policy.Fixed)
+        self._plot_readout.setText("Hover over the waveform to read time, drive and ADC voltage.")
+
+        plot_frame_lay.addWidget(self._plot, 1)
+        plot_frame_lay.addWidget(self._overview)
+        plot_frame_lay.addWidget(self._plot_readout)
         vlay.addWidget(plot_frame, 1)
         self._reset_plot_view()
         return frame
@@ -1992,10 +2038,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._ctrl.board.process_file = process_file
 
         # Clear old data
-        self._t_buf.clear()
-        self._dac_buf.clear()
-        self._adc_buf.clear()
-        self._reset_plot_view()
+        self._clear_plot()
 
         self._worker = SineLoopbackWorker(
             self._ctrl, freq, amp, dur, io_rate, dac_ch, adc_ch,
@@ -2037,13 +2080,13 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         capture = result if isinstance(result, AdwinDenseCaptureResult) else None
         if capture is None:
             return
-        self._t_buf.clear()
-        self._dac_buf.clear()
-        self._adc_buf.clear()
-        self._t_buf.extend(capture.time_s)
-        self._dac_buf.extend(capture.dac_v)
-        self._adc_buf.extend(capture.adc_v)
-        self._flush_plot()
+        self._clear_plot()
+        self._capture = capture
+        self._dense_plot.load_capture(capture.time_s, (
+            (self._curve_dac, capture.dac_v), (self._curve_adc, capture.adc_v),
+        ))
+        if len(capture.time_s):
+            self._plot_readout.setText("Preparing waveform…")
         self._log(
             "Dense ADwin capture received: "
             f"{len(capture.time_s)} points, dt={capture.timestep_s * 1000.0:.3f} ms, "
@@ -2139,22 +2182,115 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._log(f"[SELFTEST] Complete — {passed}/{total} passed.")
 
     # -----------------------------------------------------------------------
-    def _flush_plot(self) -> None:
-        import numpy as np
+    def _on_plot_loaded(self) -> None:
+        bounds = self._dense_plot.x_bounds()
+        if bounds is None:
+            return
+        view = self._dense_plot.view
+        view.setLimits(xMin=bounds[0], xMax=bounds[1],
+                       minXRange=min(2 * self._capture.timestep_s, bounds[1] - bounds[0]))
+        self._overview_region.setBounds(bounds)
+        self._overview.setXRange(*bounds, padding=0)
+        for curve, data in zip(self._overview_curves, self._dense_plot.series.values()):
+            curve.setData(*data.visible(*bounds, 800), connect="all" if data.finite else "finite",
+                          skipFiniteCheck=data.finite)
+        self._overview.enableAutoRange(x=False, y=True)
+        self._fit_loopback_plot()
+        self._sync_overview()
+        self._overview_region.show()
+        self._btn_periods.setEnabled(self._capture.points_per_period > 0)
+        self._plot_readout.setText("Hover over the waveform to read time, drive and ADC voltage.")
 
-        t = np.fromiter(self._t_buf, dtype=float)
-        dac = np.fromiter(self._dac_buf, dtype=float)
-        adc = np.fromiter(self._adc_buf, dtype=float)
-        self._curve_dac.setData(t, dac)
-        self._curve_adc.setData(t, adc)
+    def _on_plot_failed(self, message: str) -> None:
+        self._plot_readout.setText("Waveform display unavailable.")
+        self._log(f"[ERROR] Loopback plot: {message}")
 
     def _clear_plot(self) -> None:
-        self._t_buf.clear()
-        self._dac_buf.clear()
-        self._adc_buf.clear()
-        self._curve_dac.setData([], [])
-        self._curve_adc.setData([], [])
+        self._capture = None
+        self._cursor_time = None
+        self._dense_plot.clear()
+        self._dense_plot.view.setLimits(xMin=None, xMax=None, minXRange=None)
+        self._overview_region.hide()
+        for curve in self._overview_curves:
+            curve.setData([], [])
+        self._cursor_line.hide()
+        self._cursor_voltage.hide()
+        self._btn_periods.setEnabled(False)
+        self._plot_readout.setText("Hover over the waveform to read time, drive and ADC voltage.")
         self._reset_plot_view()
+
+    def _fit_loopback_plot(self) -> None:
+        if self._dense_plot.series:
+            self._dense_plot.fit()
+        else:
+            self._reset_plot_view()
+
+    def _zoom_periods(self) -> None:
+        if not self._dense_plot.series or self._capture is None:
+            return
+        span = 5 * self._capture.points_per_period * self._capture.timestep_s
+        if not math.isfinite(span) or span <= 0:
+            return
+        drive = self._dense_plot.series[self._curve_dac]
+        center = self._cursor_time
+        if center is None:
+            extremes = drive.extrema(0, len(drive.times))
+            peak = max(extremes, key=lambda index: abs(drive.values[index]))
+            center = float(drive.times[peak])
+        self._center_loopback_view(center, span)
+
+    def _center_loopback_view(self, center: float, span: float) -> None:
+        low, high = self._dense_plot.x_bounds()
+        span = min(span, high - low)
+        left = max(low, min(center - span / 2, high - span))
+        self._dense_plot.view.setXRange(left, left + span, padding=0)
+
+    def _sync_overview(self, *_) -> None:
+        if self._dense_plot.series:
+            with QtCore.QSignalBlocker(self._overview_region):
+                self._overview_region.setRegion(self._dense_plot.view.viewRange()[0])
+
+    def _on_overview_changed(self) -> None:
+        if self._overview_region.isVisible() and self._dense_plot.series:
+            left, right = self._overview_region.getRegion()
+            if right > left:
+                self._dense_plot.view.setXRange(left, right, padding=0)
+                self._sync_overview()
+
+    def _on_overview_clicked(self, event) -> None:
+        view = self._overview.getViewBox()
+        if (self._dense_plot.series and event.button() == QtCore.Qt.MouseButton.LeftButton
+                and view.sceneBoundingRect().contains(event.scenePos())):
+            center = view.mapSceneToView(event.scenePos()).x()
+            left, right = self._dense_plot.view.viewRange()[0]
+            self._center_loopback_view(center, right - left)
+
+    def _on_plot_hover(self, event) -> None:
+        pos = event[0]
+        if self._dense_plot.series and self._dense_plot.view.sceneBoundingRect().contains(pos):
+            point = self._dense_plot.view.mapSceneToView(pos)
+            drive = self._dense_plot.series[self._curve_dac]
+            adc = self._dense_plot.series[self._curve_adc]
+            index = nearest_sample(drive.times, point.x())
+            self._cursor_time = float(drive.times[index])
+            self._cursor_line.setPos(self._cursor_time)
+            self._cursor_voltage.setPos(point.y())
+            self._cursor_line.show()
+            self._cursor_voltage.show()
+            self._plot_readout.setText(
+                f"{self._cursor_time * 1000:,.3f} ms   ·   Drive {drive.values[index]:+.4f} V"
+                f"   ·   ADC {adc.values[index]:+.4f} V"
+            )
+        else:
+            self._cursor_line.hide()
+            self._cursor_voltage.hide()
+
+    def eventFilter(self, watched, event) -> bool:
+        if event.type() == QtCore.QEvent.Type.Leave and watched is self._plot.viewport():
+            self._mouse_proxy.flush()
+            self._cursor_line.hide()
+            self._cursor_voltage.hide()
+        return super().eventFilter(watched, event)
 
     def _capture_basename(self) -> str:
         from datetime import datetime
@@ -2165,8 +2301,11 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
     def _save_plot_image(self) -> None:
         if not hasattr(self, "_plot"):
             return
-        if len(self._t_buf) == 0:
+        if self._capture is None or len(self._capture.time_s) == 0:
             self._log("[WARNING] No loopback capture is loaded; run a test before saving the plot.")
+            return
+        if not self._dense_plot.series:
+            self._log("[WARNING] The waveform is not ready to save.")
             return
 
         default_path = str(Path.home() / f"{self._capture_basename()}.png")
@@ -2179,6 +2318,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         if not path:
             return
 
+        self._dense_plot.redraw()
         pixmap = self._plot.grab()
         if not pixmap.save(path):
             self._log(f"[ERROR] Failed to save plot image: {path}")
@@ -2186,7 +2326,8 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._log(f"Saved loopback plot image: {path}")
 
     def _save_plot_csv(self) -> None:
-        if len(self._t_buf) == 0:
+        capture = self._capture
+        if capture is None or len(capture.time_s) == 0:
             self._log("[WARNING] No loopback capture is loaded; run a test before saving CSV data.")
             return
 
@@ -2200,7 +2341,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         if not path:
             return
 
-        rows = zip(self._t_buf, self._dac_buf, self._adc_buf)
+        rows = zip(capture.time_s, capture.dac_v, capture.adc_v)
         with open(path, "w", newline="", encoding="utf-8") as fh:
             writer = csv.writer(fh)
             writer.writerow(["time_s", "dac_v", "adc_v"])
@@ -2221,14 +2362,14 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         x_range, y_range = self._default_plot_ranges()
         self._plot.setXRange(*x_range, padding=0.0)
         self._plot.setYRange(*y_range, padding=0.0)
+        self._overview.setXRange(*x_range, padding=0.0)
+        self._overview.setYRange(*y_range, padding=0.0)
 
     def _on_plot_mouse_clicked(self, event) -> None:
         if not hasattr(self, "_plot") or not event.double():
             return
         if self._plot.getViewBox().sceneBoundingRect().contains(event.scenePos()):
-            self._plot.enableAutoRange(axis=pg.ViewBox.XYAxes, enable=True)
-            self._plot.getViewBox().autoRange()
-            self._plot.enableAutoRange(axis=pg.ViewBox.XYAxes, enable=False)
+            self._fit_loopback_plot()
 
     # -----------------------------------------------------------------------
     # Console
