@@ -47,17 +47,32 @@ from rapidpy_common.af_relay_settings import (  # noqa: E402
 from rapidpy_common.dense_plot import DensePlot, WAVEFORM_HINT, nearest_sample, waveform_curve  # noqa: E402
 from rapidpy_common.glass import (  # noqa: E402
     GLASS,
-    apply_glass_shadow,
     apply_glassmorphism_theme,
     install_glass_shell,
     set_status_chip,
     style_glass_plot,
+)
+from rapidpy_common.layout_store import (  # noqa: E402
+    LAYOUT_VERSION,
+    clamp_window_to_screen,
+    clear_layout,
+    restore_window_geometry,
+    save_layout,
+    validate_layout_record,
 )
 from rapidpy_common.ui import (  # noqa: E402
     apply_window_bounds_guard,
     load_app_icon,
     set_app_icon,
 )
+from rapidpy_common.widgets import (  # noqa: E402
+    ConsolePanel,
+    GlassBanner,
+    PlotReadoutRow,
+    SideTabRail,
+    TelemetryStrip,
+)
+from rapidpy_common.workspace import CardSpec, CardWorkspace  # noqa: E402
 from rapidpy_common.af_diagnostic_safety import (  # noqa: E402
     af_diagnostic_operation, recover_af_diagnostic, ManualAdwinDiagnostic,
     recover_af_diagnostic_by_boot,
@@ -67,7 +82,6 @@ from rapidpy_common.hardware_safety import HardwareSafetyError, HardwareSafetySt
 
 from rapidpy_common.relay_wiring import ROLE_LABELS, load_relay_wiring, preserve_relay_migration, relay_wiring_path
 from .relay_wizard import RelayWiringSetup
-from .workspace import Workspace, valid_workspace
 
 
 LOOPBACK_WIRING_TEXT = (
@@ -81,7 +95,8 @@ MAX_DRIVE_LIMIT_V = 9.999
 LIMITED_MODE = "amplifier_connected"
 FULL_RANGE_MODE = "loopback_only"
 FULL_RANGE_LABEL = "Loopback only - full range (amplifier unplugged)"
-LAYOUT_VERSION = 2
+_LAYOUT_CARD_KEYS = ("controls", "console", "plot")
+_LEGACY_LAYOUT_KEYS = ("window_geometry", "dock_state", "controls_tab", "diagnostics_tab")
 
 
 def _validated_drive_limit(value) -> float:
@@ -109,8 +124,17 @@ class DriveVoltageSpinBox(QtWidgets.QDoubleSpinBox):
         self.setKeyboardTracking(False)
         self.lineEdit().textEdited.connect(self._clear_rejection)
 
+    def _set_refused_style(self, refused: bool) -> None:
+        if bool(self.property("refused")) != refused:
+            self.setProperty("refused", refused)
+            style = self.style()
+            if style is not None:
+                style.unpolish(self)
+                style.polish(self)
+
     def _clear_rejection(self):
         self._rejected_voltage = None
+        self._set_refused_style(False)
 
     def _over_limit_text(self, text):
         volts, valid = self.locale().toDouble(text.removesuffix(self.suffix()).strip())
@@ -120,6 +144,7 @@ class DriveVoltageSpinBox(QtWidgets.QDoubleSpinBox):
 
     def _reject(self, volts):
         self._rejected_voltage = volts
+        self._set_refused_style(True)
         try:
             check_drive_limit(volts, self.maximum())
         except AdwinError as exc:
@@ -182,218 +207,6 @@ def loopback_wiring_tooltip(intro: str) -> str:
     else:
         picture = f"<br>{escape(LOOPBACK_WIRING_TEXT)}"
     return f"<qt>{body}{picture}</qt>"
-
-
-# App-local glass theme
-# ---------------------------------------------------------------------------
-_ADWIN_COMMS_QSS = f"""
-QWidget#glassBackdrop QFrame#glassHeader {{
-    border-radius: 16px;
-}}
-QWidget#glassBackdrop QLabel#glassHeaderTitle {{
-    font-size: 19px;
-    font-weight: 780;
-}}
-QWidget#glassBackdrop QLabel#glassHeaderSubtitle {{
-    font-size: 11px;
-}}
-QWidget#glassBackdrop QLabel#statusChip {{
-    font-size: 11px;
-    padding: 3px 9px;
-    border-radius: 9px;
-    font-weight: 700;
-}}
-QWidget#glassBackdrop QFrame#telemetryStrip {{
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-        stop:0 rgba(255, 255, 255, 0.78), stop:1 rgba(255, 255, 255, 0.54));
-    border: 1px solid rgba(255, 255, 255, 0.92);
-    border-bottom: 1px solid rgba(122, 2, 25, 0.18);
-    border-radius: 14px;
-}}
-QWidget#glassBackdrop QFrame#telemetryCell {{
-    background: rgba(255, 255, 255, 0.58);
-    border: 1px solid rgba(122, 2, 25, 0.14);
-    border-radius: 10px;
-}}
-QFrame#relayWiringWarning {{
-    background: #fff0c2;
-    border: 1px solid #d49b31;
-    border-radius: 16px;
-}}
-QFrame#relayWiringWarning QLabel {{
-    color: #643900;
-    font-weight: 700;
-}}
-QWidget#glassBackdrop QFrame#workspaceCard {{
-    background: rgba(255, 255, 255, 0.60);
-    border: 1px solid rgba(255, 255, 255, 0.85);
-    border-radius: 16px;
-}}
-QWidget#glassBackdrop QLabel#panelTitle {{
-    color: {GLASS.ink};
-    font-size: 14px;
-    font-weight: 650;
-}}
-QWidget#glassBackdrop QToolButton#cardToggle {{
-    background: rgba(255, 255, 255, 0.55);
-    border: 1px solid rgba(75, 43, 49, 0.10);
-    color: {GLASS.muted};
-    border-radius: 8px;
-    padding: 0;
-}}
-QWidget#glassBackdrop QToolButton#cardToggle:hover,
-QWidget#glassBackdrop QToolButton#cardToggle:focus {{
-    background: rgba(122, 2, 25, 0.12);
-    border-color: {GLASS.maroon};
-    color: {GLASS.maroon};
-}}
-QWidget#glassBackdrop QLabel#telemetryKey {{
-    color: {GLASS.muted};
-    font-size: 9px;
-    font-weight: 720;
-    letter-spacing: 0.6px;
-}}
-QWidget#glassBackdrop QLabel#rangeHint {{
-    color: {GLASS.muted};
-    font-size: 11px;
-}}
-QWidget#glassBackdrop QLabel#fieldLabel {{
-    color: {GLASS.ink};
-    font-weight: 600;
-}}
-QWidget#glassBackdrop QLineEdit,
-QWidget#glassBackdrop QSpinBox,
-QWidget#glassBackdrop QDoubleSpinBox {{
-    min-height: 18px;
-    padding: 3px 8px;
-    border-radius: 9px;
-}}
-QWidget#glassBackdrop QSpinBox,
-QWidget#glassBackdrop QDoubleSpinBox {{
-    padding-right: 26px;
-}}
-QWidget#glassBackdrop QLabel#adcReadout {{
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-        stop:0 rgba(255, 255, 255, 0.88), stop:1 rgba(255, 255, 255, 0.64));
-    border: 1px solid rgba(122, 2, 25, 0.24);
-    border-radius: 9px;
-    padding: 3px 9px;
-    color: {GLASS.maroon_dark};
-    font-family: Consolas, "Cascadia Mono", monospace;
-    font-size: 12px;
-    font-weight: 750;
-}}
-QWidget#glassBackdrop QLabel#digoutBadge {{
-    background: rgba(255, 255, 255, 0.72);
-    border: 1px solid rgba(122, 2, 25, 0.20);
-    border-radius: 9px;
-    padding: 3px 9px;
-    color: {GLASS.ink};
-    font-family: Consolas, "Cascadia Mono", monospace;
-    font-size: 11px;
-    font-weight: 700;
-}}
-QWidget#glassBackdrop QPushButton#safetyStop {{
-    color: #7c2d12;
-    background: rgba(254, 243, 199, 0.92);
-    border: 1px solid rgba(180, 83, 9, 0.55);
-    border-radius: 10px;
-    padding: 5px 13px;
-    font-weight: 750;
-}}
-QWidget#glassBackdrop QPushButton#safetyStop:hover:enabled {{
-    background: rgba(253, 230, 138, 0.98);
-    border-color: rgba(180, 83, 9, 0.82);
-}}
-QWidget#glassBackdrop QPushButton#safetyStop:disabled {{
-    color: rgba(73, 59, 62, 0.62);
-    background: rgba(255, 255, 255, 0.42);
-    border: 1px dashed rgba(122, 2, 25, 0.28);
-    font-weight: 600;
-}}
-QWidget#glassBackdrop QPushButton#safetyRecover {{
-    color: #fff9eb;
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-        stop:0 #b91c1c, stop:1 {GLASS.maroon_dark});
-    border: 1px solid rgba(255, 255, 255, 0.45);
-    border-radius: 10px;
-    padding: 5px 13px;
-    font-weight: 750;
-}}
-QWidget#glassBackdrop QPushButton#safetyRecover:hover:enabled {{
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-        stop:0 #dc2626, stop:1 #6b0218);
-}}
-QWidget#glassBackdrop QPushButton#safetyRecover:focus:enabled {{
-    border: 2px solid {GLASS.gold};
-}}
-QWidget#glassBackdrop QPushButton#safetyRecover:disabled {{
-    color: rgba(127, 29, 29, 0.64);
-    background: rgba(254, 226, 226, 0.48);
-    border: 1px dashed rgba(185, 28, 28, 0.36);
-    font-weight: 620;
-}}
-QWidget#glassBackdrop QPushButton#relayToggle {{
-    min-height: 31px;
-    padding: 3px 6px;
-    border-radius: 9px;
-    font-size: 11px;
-    font-weight: 680;
-}}
-QWidget#glassBackdrop QPushButton#compactBtn,
-QWidget#glassBackdrop QPushButton#accent {{
-    padding: 5px 11px;
-    border-radius: 10px;
-}}
-QWidget#glassBackdrop QFrame#card {{
-    border-radius: 16px;
-}}
-QWidget#glassBackdrop QLabel#cardTitle {{
-    font-size: 13px;
-    font-weight: 760;
-}}
-QWidget#glassBackdrop QFrame#plotContainer {{
-    background: rgba(255, 255, 255, 0.55);
-    border: 1px solid rgba(122, 2, 25, 0.16);
-    border-radius: 11px;
-}}
-QWidget#glassBackdrop QListWidget#sideTabs {{
-    background: rgba(255, 255, 255, 0.40);
-    border: 1px solid rgba(255, 255, 255, 0.88);
-    border-right: 1px solid rgba(122, 2, 25, 0.14);
-    border-radius: 14px;
-    padding: 5px;
-    outline: none;
-}}
-QWidget#glassBackdrop QListWidget#sideTabs::item {{
-    color: {GLASS.muted};
-    font-weight: 640;
-    padding: 4px 8px;
-    margin: 2px 0px;
-    border-radius: 10px;
-    border-left: 3px solid transparent;
-}}
-QWidget#glassBackdrop QListWidget#sideTabs::item:hover {{
-    background: rgba(255, 255, 255, 0.66);
-}}
-QWidget#glassBackdrop QListWidget#sideTabs::item:selected {{
-    background: rgba(255, 255, 255, 0.92);
-    color: {GLASS.maroon};
-    border-left: 3px solid {GLASS.maroon};
-}}
-QWidget#glassBackdrop QTabWidget#diagTabs::pane {{
-    background: transparent;
-    border: none;
-    border-top: 1px solid rgba(122, 2, 25, 0.14);
-    top: -1px;
-}}
-QWidget#glassBackdrop QTabWidget#diagTabs QTabBar::tab {{
-    padding: 5px 13px;
-    border-radius: 9px;
-    margin: 0px 4px 5px 0px;
-    font-size: 12px;
-}}
-"""
 
 
 # ---------------------------------------------------------------------------
@@ -472,23 +285,10 @@ def _save_config(cfg: AdwinCommsConfig) -> None:
 
 def _write_layout_settings(cfg: AdwinCommsConfig) -> None:
     # Preserve legacy relay settings verbatim while Close may still hold the hardware lease.
-    try:
-        payload = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    except (FileNotFoundError, ValueError):
-        payload = {}
-    except OSError:
-        return
-    if not isinstance(payload, dict):
-        payload = {}
-    for key in ("window_geometry", "dock_state", "controls_tab", "diagnostics_tab", "layout"):
-        payload.pop(key, None)
     if cfg.layout:
-        payload["layout"] = cfg.layout
-    output = QtCore.QSaveFile(str(CONFIG_PATH))
-    if output.open(QtCore.QIODevice.OpenModeFlag.WriteOnly):
-        data = json.dumps(payload, indent=2).encode("utf-8")
-        if output.write(data) == len(data):
-            output.commit()
+        save_layout(CONFIG_PATH, cfg.layout, legacy_keys=_LEGACY_LAYOUT_KEYS)
+    else:
+        clear_layout(CONFIG_PATH, legacy_keys=_LEGACY_LAYOUT_KEYS)
 
 
 def _split_btl_path(
@@ -1011,55 +811,6 @@ class AdwinOutputWorker(QtCore.QThread):
             self.error = exc
 
 
-def _clamp_window_to_screen(
-    window: QtWidgets.QWidget,
-    fallback_screen: QtGui.QScreen | None,
-    *,
-    screen: QtGui.QScreen | None = None,
-) -> None:
-    frame = window.frameGeometry()
-
-    def overlap(candidate):
-        intersection = frame.intersected(candidate.availableGeometry())
-        return intersection.width() * intersection.height()
-
-    if screen is None:
-        screen = max(QtGui.QGuiApplication.screens(), key=overlap, default=None)
-        if screen is None or not overlap(screen):
-            screen = fallback_screen
-    if screen is None or window.isMaximized() or window.isFullScreen():
-        return
-    area = screen.availableGeometry()
-    max_width = max(1, area.width() - (frame.width() - window.width()))
-    max_height = max(1, area.height() - (frame.height() - window.height()))
-    if window.minimumWidth() > max_width or window.minimumHeight() > max_height:
-        window.setMinimumSize(min(window.minimumWidth(), max_width), min(window.minimumHeight(), max_height))
-    window.resize(
-        min(window.width(), max_width),
-        min(window.height(), max_height),
-    )
-    frame = window.frameGeometry()
-    target = QtCore.QPoint(
-        max(area.left(), min(frame.left(), area.right() - frame.width() + 1)),
-        max(area.top(), min(frame.top(), area.bottom() - frame.height() + 1)),
-    )
-    if target != frame.topLeft():
-        window.move(window.pos() + target - frame.topLeft())
-
-
-class _ReadoutRow(QtWidgets.QWidget):
-    """Keep per-sample QLabel size hints from invalidating the plot layout."""
-
-    def __init__(self):
-        super().__init__()
-        self.label = QtWidgets.QLabel(self)
-        self.label.setObjectName("hint")
-        self.setFixedHeight(18)
-
-    def resizeEvent(self, event):
-        self.label.setGeometry(self.rect())
-
-
 class AdwinCommsApp(QtWidgets.QMainWindow):
     history_warning = QtCore.Signal(str)
 
@@ -1374,7 +1125,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
     # UI construction
     # -----------------------------------------------------------------------
     def _fit_to_screen(self, screen=None) -> None:
-        _clamp_window_to_screen(self, self.screen(), screen=screen)
+        clamp_window_to_screen(self, self.screen(), screen=screen)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -1384,46 +1135,73 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self.setWindowTitle("ADwin Communication Tester")
         self.setMinimumSize(960, 640)
         self.resize(1280, 800)
-        self.setStyleSheet(_ADWIN_COMMS_QSS)
 
         # ── Root ────────────────────────────────────────────────────────────
         root = QtWidgets.QWidget()
         root_layout = QtWidgets.QVBoxLayout(root)
         root_layout.setContentsMargins(0, 0, 0, 0)
         root_layout.setSpacing(6)
+
+        assets_dir = Path(__file__).resolve().parent.parent / "assets"
+        icon = load_app_icon("adwin_icon.png", assets_dir)
+
+        # Lists populated by card builders, used in _update_hw_enabled
+        self._hw_widgets: list[QtWidgets.QWidget] = []
+        self._booted_widgets: list[QtWidgets.QWidget] = []
+
+        # ── Readouts and safety controls (pinned outside CardWorkspace) ─────
+        telemetry_strip = self._build_readout_strip()
         self.header = install_glass_shell(
             self,
             root,
             title="ADwin Communication Tester",
             subtitle="Board boot, relay outputs, direct DAC/ADC and board-timed sine loopback for the AF waveform controller.",
             margins=10,
+            icon=icon if not icon.isNull() else None,
+            telemetry_strip=telemetry_strip,
         )
-        if isinstance(self.header.layout(), QtWidgets.QHBoxLayout):
-            self.header.layout().setContentsMargins(14, 7, 12, 7)
-        if self.centralWidget() is not None and self.centralWidget().layout() is not None:
-            self.centralWidget().layout().setSpacing(6)
-        # Add subtle app icon mark to the left of the glass header title
-        assets_dir = Path(__file__).resolve().parent.parent / "assets"
-        icon = load_app_icon("adwin_icon.png", assets_dir)
-        if not icon.isNull() and isinstance(self.header.layout(), QtWidgets.QHBoxLayout):
-            mark = QtWidgets.QLabel()
-            mark.setPixmap(icon.pixmap(32, 32))
-            mark.setFixedSize(32, 32)
-            mark.setAccessibleName("ADwin Communication Tester icon")
-            self.header.layout().insertWidget(0, mark)
-
-        # Lists populated by card builders, used in _update_hw_enabled
-        self._hw_widgets: list[QtWidgets.QWidget] = []
-        self._booted_widgets: list[QtWidgets.QWidget] = []
-
-        # ── Readouts and safety controls ────────────────────
-        root_layout.addWidget(self._build_readout_strip())
         root_layout.addWidget(self._build_wiring_warning())
 
         # Only the region below the readouts and wiring warning can be rearranged.
         plot = self._build_plot_panel()
-        self._workspace = Workspace(self._build_control_tabs(), self._build_diagnostics_tabs_panel(),
-                                    plot, self._overview)
+        self._workspace = CardWorkspace(
+            [
+                CardSpec(
+                    key="controls",
+                    title="Controls",
+                    body=self._build_control_tabs(),
+                    default_slot=("left", 0),
+                    min_width=344,
+                    min_height=160,
+                    scrollable=False,
+                ),
+                CardSpec(
+                    key="console",
+                    title="Console & Self-Test",
+                    body=self._build_diagnostics_tabs_panel(),
+                    default_slot=("left", 1),
+                    min_width=344,
+                    min_height=196,
+                    scrollable=True,
+                ),
+                CardSpec(
+                    key="plot",
+                    title="Loopback Signal Plot",
+                    body=plot,
+                    default_slot=("right", 0),
+                    min_width=440,
+                    min_height=320,
+                    scrollable=True,
+                    collapse_target=self._overview,
+                    collapse_target_name="plot overview",
+                ),
+            ],
+        )
+        self._layout_save_timer = QtCore.QTimer(self)
+        self._layout_save_timer.setSingleShot(True)
+        self._layout_save_timer.setInterval(250)
+        self._layout_save_timer.timeout.connect(self._save_layout)
+        self._workspace.layoutChanged.connect(self._layout_save_timer.start)
         root_layout.addWidget(self._workspace, 1)
 
         view_menu = self.menuBar().addMenu("&View")
@@ -1433,9 +1211,11 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._spin_amp.refused.connect(self._drive_refused)
         self._spin_dac_v.refused.connect(self._drive_refused)
         self._refresh_drive_controls()
+        self._update_hw_enabled()
 
     def _reset_layout(self) -> None:
         self._workspace.reset()
+        self._layout_save_timer.stop()
         self.show_control_tab(self.CONTROL_TABS[0][0])
         self._diag_tabs.setCurrentIndex(0)
         self._cfg.layout = {}
@@ -1458,33 +1238,8 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             "sine": self._build_siggen_card(),
             "device_scan": self._build_device_diag_card(),
         }
-        panel = QtWidgets.QWidget()
-        panel.setObjectName("controlTabsPanel")
-        lay = QtWidgets.QHBoxLayout(panel)
-        lay.setContentsMargins(10, 10, 10, 10)
-        lay.setSpacing(8)
-
-        self._control_nav = QtWidgets.QListWidget()
-        self._control_nav.setObjectName("sideTabs")
-        self._control_nav.setAccessibleName("Tester control sections")
-        self._control_nav.setFixedWidth(104)
-        self._control_nav.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
-        self._control_nav.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Expanding)
-        self._control_stack = QtWidgets.QStackedWidget()
-        self._control_stack.setObjectName("sideTabPages")
-        self._control_pages: dict[str, QtWidgets.QScrollArea] = {}
+        pages = []
         for key, title, tip in self.CONTROL_TABS:
-            item = QtWidgets.QListWidgetItem(title)
-            item.setData(QtCore.Qt.UserRole, key)
-            item.setToolTip(tip)
-            item.setSizeHint(QtCore.QSize(94, 40))
-            self._control_nav.addItem(item)
-            # Each page scrolls independently when the controls are constrained.
-            page = QtWidgets.QScrollArea()
-            page.setObjectName("panelScroll")
-            page.setWidgetResizable(True)
-            page.setFrameShape(QtWidgets.QFrame.NoFrame)
-            page.setAccessibleName(f"{title} controls")
             body = QtWidgets.QWidget()
             body_lay = QtWidgets.QVBoxLayout(body)
             body_lay.setContentsMargins(0, 0, 2, 2)
@@ -1492,60 +1247,37 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             body_lay.addWidget(cards[key], 1 if key == "device_scan" else 0)
             if key != "device_scan":
                 body_lay.addStretch(1)
-            page.setWidget(body)
-            self._control_stack.addWidget(page)
-            self._control_pages[key] = page
-        self._control_nav.currentRowChanged.connect(self._on_control_tab_changed)
-        self._control_nav.setCurrentRow(0)
-        lay.addWidget(self._control_nav)
-        lay.addWidget(self._control_stack, 1)
-        return panel
+            pages.append((key, title, tip, body))
 
-    def _on_control_tab_changed(self, row: int) -> None:
-        if 0 <= row < len(self.CONTROL_TABS):
-            self._control_stack.setCurrentIndex(row)
+        self._control_rail = SideTabRail(pages, rail_width=104)
+        self._control_rail.setObjectName("controlTabsPanel")
+        self._control_rail.nav.setAccessibleName("Tester control sections")
+        self._control_nav = self._control_rail.nav
+        self._control_stack = self._control_rail.stack
+        self._control_pages = self._control_rail.pages
+        return self._control_rail
 
     def show_control_tab(self, key: str) -> None:
         """Select a left-hand control tab by key (see CONTROL_TABS)."""
-        keys = [k for k, *_ in self.CONTROL_TABS]
-        self._control_nav.setCurrentRow(keys.index(key))
+        self._control_rail.set_current_key(key)
 
     # ── Readouts & always-visible safety controls ─────────────────────────
     def _build_readout_strip(self) -> QtWidgets.QFrame:
-        strip = QtWidgets.QFrame()
-        strip.setObjectName("telemetryStrip")
-        apply_glass_shadow(strip, blur=20, offset_y=4, alpha=24)
-        lay = QtWidgets.QHBoxLayout(strip)
-        lay.setContentsMargins(10, 5, 10, 5)
-        lay.setSpacing(8)
-
-        def make_cell(key_text: str, value_widget: QtWidgets.QWidget) -> QtWidgets.QFrame:
-            cell = QtWidgets.QFrame()
-            cell.setObjectName("telemetryCell")
-            cl = QtWidgets.QVBoxLayout(cell)
-            cl.setContentsMargins(9, 3, 9, 3)
-            cl.setSpacing(0)
-            k = QtWidgets.QLabel(key_text)
-            k.setObjectName("telemetryKey")
-            cl.addWidget(k)
-            cl.addWidget(value_widget)
-            return cell
+        strip = TelemetryStrip()
 
         self._lbl_digout = QtWidgets.QLabel("Digout: 0x00")
         self._lbl_digout.setObjectName("digoutBadge")
         self._lbl_digout.setAccessibleName("Digital output hex word")
-        lay.addWidget(make_cell("DIGITAL OUTPUTS", self._lbl_digout))
+        strip.add_widget("DIGITAL OUTPUTS", self._lbl_digout)
 
         self._lbl_adc_result = QtWidgets.QLabel("—  V")
         self._lbl_adc_result.setObjectName("adcReadout")
         self._lbl_adc_result.setAccessibleName("Latest direct ADC voltage reading")
-        lay.addWidget(make_cell("LAST ADC READ", self._lbl_adc_result))
+        strip.add_widget("LAST ADC READ", self._lbl_adc_result)
 
         self._lbl_drive_mode = QtWidgets.QLabel()
         self._lbl_drive_mode.setWordWrap(True)
-        lay.addWidget(make_cell("DRIVE LIMIT", self._lbl_drive_mode))
-
-        lay.addStretch(1)
+        strip.add_widget("DRIVE LIMIT", self._lbl_drive_mode)
 
         # Always-visible abort / output-recovery controls
         self._btn_stop_sig = QtWidgets.QPushButton("■  Stop Capture")
@@ -1554,7 +1286,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._btn_stop_sig.setToolTip("Request cancellation of the active ADwin sine loopback capture.")
         self._btn_stop_sig.setAccessibleName("Stop active sine loopback capture")
         self._btn_stop_sig.clicked.connect(self._stop_sig)
-        lay.addWidget(self._btn_stop_sig)
+        strip.add_safety_action(self._btn_stop_sig)
 
         self._btn_recover_outputs = QtWidgets.QPushButton("Recover Outputs Off")
         self._btn_recover_outputs.setObjectName("safetyRecover")
@@ -1565,24 +1297,20 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             "Recover ADwin outputs off, zero DACs and clear relays"
         )
         self._btn_recover_outputs.clicked.connect(self._all_relays_off)
-        lay.addWidget(self._btn_recover_outputs)
+        strip.add_safety_action(self._btn_recover_outputs)
 
         return strip
 
     def _build_wiring_warning(self) -> QtWidgets.QFrame:
-        self._wiring_banner = QtWidgets.QFrame()
-        self._wiring_banner.setObjectName("relayWiringWarning")
-        layout = QtWidgets.QHBoxLayout(self._wiring_banner)
-        layout.setContentsMargins(15, 5, 9, 5)
-        layout.setSpacing(12)
-        message = QtWidgets.QLabel("Relay wiring needs confirmation - AF firing is blocked")
-        message.setWordWrap(True)
-        layout.addWidget(message, 1)
+        self._wiring_banner = GlassBanner(
+            level="warning",
+            text="Relay wiring needs confirmation - AF firing is blocked",
+        )
         self._btn_wiring_setup_warning = QtWidgets.QPushButton("Relay Wiring Setup...")
         self._btn_wiring_setup_warning.setObjectName("compactBtn")
         self._btn_wiring_setup_warning.clicked.connect(self._open_relay_wiring_setup)
         self._btn_wiring_setup_warning.setEnabled(False)
-        layout.addWidget(self._btn_wiring_setup_warning)
+        self._wiring_banner.add_action(self._btn_wiring_setup_warning)
         return self._wiring_banner
 
     # ── Card helpers ─────────────────────────────────────────────────────────
@@ -1590,7 +1318,6 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
     def _card(title: str) -> tuple[QtWidgets.QFrame, QtWidgets.QVBoxLayout]:
         frame = QtWidgets.QFrame()
         frame.setObjectName("card")
-        apply_glass_shadow(frame, blur=22, offset_y=5, alpha=26)
         layout = QtWidgets.QVBoxLayout(frame)
         layout.setContentsMargins(11, 8, 11, 9)
         layout.setSpacing(5)
@@ -2063,18 +1790,14 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         console_lay = QtWidgets.QVBoxLayout(console_tab)
         console_lay.setContentsMargins(0, 6, 0, 0)
         console_lay.setSpacing(5)
-        self._console = QtWidgets.QPlainTextEdit()
-        self._console.setReadOnly(True)
+        self._console_panel = ConsolePanel(max_blocks=2000)
+        self._console = self._console_panel.edit
         self._console.setMinimumHeight(48)
-        self._console.setSizePolicy(
-            QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding
-        )
-        self._console.setObjectName("console")
         self._console.setPlaceholderText(
             "Timestamped ADwin driver, relay, direct DAC/ADC, self-test, and loopback events will appear here."
         )
         self._console.setAccessibleName("ADwin activity console log")
-        console_lay.addWidget(self._console, 1)
+        console_lay.addWidget(self._console_panel, 1)
         console_footer = QtWidgets.QHBoxLayout()
         console_footer.addStretch(1)
         self._btn_clear_console = QtWidgets.QPushButton("Clear Console")
@@ -2216,9 +1939,8 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._overview.scene().sigMouseClicked.connect(self._on_overview_clicked)
         self._dense_plot.view.sigXRangeChanged.connect(self._sync_overview)
 
-        readout = _ReadoutRow()
+        readout = PlotReadoutRow("Hover over the waveform to read time, drive and ADC voltage.")
         self._plot_readout = readout.label
-        self._plot_readout.setText("Hover over the waveform to read time, drive and ADC voltage.")
 
         plot_frame_lay.addWidget(self._plot, 1)
         help_lbl = QtWidgets.QLabel(WAVEFORM_HINT)
@@ -2930,47 +2652,42 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         c.sig_duration = self._spin_dur.value()
         c.sig_io_rate = self._spin_iorate.value()
 
+    def _layout_tab_specs(self) -> dict[str, list[str] | range]:
+        return {
+            "controls": [key for key, *_ in self.CONTROL_TABS],
+            "diagnostics": range(self._diag_tabs.count()),
+        }
+
     def _save_layout(self) -> None:
+        self._layout_save_timer.stop()
         self._cfg.layout = {
             "version": LAYOUT_VERSION,
             "geometry": list(self.normalGeometry().getRect()),
             "maximized": self.isMaximized(),
-            "controls_tab": self._control_nav.currentItem().data(QtCore.Qt.UserRole),
-            "diagnostics_tab": self._diag_tabs.currentIndex(),
+            "tabs": {
+                "controls": self._control_rail.current_key(),
+                "diagnostics": self._diag_tabs.currentIndex(),
+            },
             **self._workspace.snapshot(),
         }
         _write_layout_settings(self._cfg)
 
     def _restore_layout(self) -> None:
-        screen = self.screen() or QtGui.QGuiApplication.primaryScreen()
-        if screen is not None:
-            area = screen.availableGeometry()
-            self.setMinimumSize(min(680, area.width()), min(560, area.height()))
-            self.resize(min(1680, round(area.width() * .92)), min(940, round(area.height() * .90)))
-
         state = self._cfg.layout
-        if not isinstance(state, dict):
-            state = {}
-        rect = state.get("geometry")
-        tab = state.get("diagnostics_tab")
-        if (type(state.get("version")) is int and state["version"] == LAYOUT_VERSION
-                and valid_workspace(state)
-                and isinstance(rect, list) and len(rect) == 4
-                and all(type(v) is int and abs(v) < 1_000_000 for v in rect)
-                and 0 < rect[2] <= 65535 and 0 < rect[3] <= 65535
-                and type(state.get("maximized")) is bool
-                and state.get("controls_tab") in [key for key, *_ in self.CONTROL_TABS]
-                and type(tab) is int and 0 <= tab < self._diag_tabs.count()):
-            self.setGeometry(*rect)
-            self._fit_to_screen()
-            if state["maximized"]:
-                self.setWindowState(QtCore.Qt.WindowMaximized)
+        tab_specs = self._layout_tab_specs()
+        valid = validate_layout_record(state, card_keys=_LAYOUT_CARD_KEYS, tab_specs=tab_specs)
+        restore_window_geometry(
+            self,
+            state if valid else None,
+            preferred=(1680, 940),
+            min_size=(680, 560),
+        )
+        if valid:
             self._workspace.restore(state)
-            self.show_control_tab(state["controls_tab"])
-            self._diag_tabs.setCurrentIndex(tab)
+            self.show_control_tab(state["tabs"]["controls"])
+            self._diag_tabs.setCurrentIndex(state["tabs"]["diagnostics"])
         else:
             self._cfg.layout = {}
-            self._fit_to_screen()
 
     def _continue_close(self) -> None:
         if self._close_prompt_open or not self._close_after_cleanup:
