@@ -324,6 +324,30 @@ QWidget#glassBackdrop QFrame#plotContainer {{
     border: 1px solid rgba(122, 2, 25, 0.16);
     border-radius: 11px;
 }}
+QWidget#glassBackdrop QListWidget#sideTabs {{
+    background: rgba(255, 255, 255, 0.40);
+    border: 1px solid rgba(255, 255, 255, 0.88);
+    border-right: 1px solid rgba(122, 2, 25, 0.14);
+    border-radius: 14px;
+    padding: 5px;
+    outline: none;
+}}
+QWidget#glassBackdrop QListWidget#sideTabs::item {{
+    color: {GLASS.muted};
+    font-weight: 640;
+    padding: 4px 8px;
+    margin: 2px 0px;
+    border-radius: 10px;
+    border-left: 3px solid transparent;
+}}
+QWidget#glassBackdrop QListWidget#sideTabs::item:hover {{
+    background: rgba(255, 255, 255, 0.66);
+}}
+QWidget#glassBackdrop QListWidget#sideTabs::item:selected {{
+    background: rgba(255, 255, 255, 0.92);
+    color: {GLASS.maroon};
+    border-left: 3px solid {GLASS.maroon};
+}}
 QWidget#glassBackdrop QTabWidget#diagTabs::pane {{
     background: transparent;
     border: none;
@@ -379,6 +403,7 @@ class AdwinCommsConfig:
     sig_duration: float = 5.0
     sig_io_rate: float = 1000.0
     window_geometry: str = ""
+    controls_tab: str = ""      # selected left-hand side tab key
     amp_connected_max_v: float = DEFAULT_DRIVE_LIMIT_V
     legacy_relay_settings: dict = field(default_factory=dict)
 
@@ -933,6 +958,17 @@ class AdwinOutputWorker(QtCore.QThread):
             self.error = exc
 
 
+class _ControlTabPage(QtWidgets.QScrollArea):
+    """One side-tab page: scrolls vertically only on short screens, never squeezes its card."""
+
+    def minimumSizeHint(self) -> QtCore.QSize:
+        hint = super().minimumSizeHint()
+        widget = self.widget()
+        if widget is None:
+            return hint
+        return QtCore.QSize(widget.minimumSizeHint().width() + 2 * self.frameWidth(), hint.height())
+
+
 class AdwinCommsApp(QtWidgets.QMainWindow):
     history_warning = QtCore.Signal(str)
 
@@ -1283,7 +1319,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             self._controls_scroll.show()
             self._plot_card.show()
             self._splitter.show()
-            left_w = max(560, min(640, int(self.width() * 0.44)))
+            left_w = max(self._controls_scroll.minimumSizeHint().width(), min(640, int(self.width() * 0.44)))
             self._splitter.setSizes([left_w, max(480, self.width() - left_w)])
 
     def _build_ui(self) -> None:
@@ -1337,31 +1373,8 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         root_layout.addWidget(self._compact_tabs, 1)
         root_layout.addWidget(h_splitter, 1)
 
-        # ── LEFT: scrollable control cards (all 4 primary cards visible at 1280x800) ──
-        left_scroll = QtWidgets.QScrollArea()
-        left_scroll.setObjectName("panelScroll")
-        left_scroll.setWidgetResizable(True)
-        left_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
-        left_scroll.setMinimumWidth(540)
-        left_scroll.setMaximumWidth(660)
-        left_container = QtWidgets.QWidget()
-        ctrl_grid = QtWidgets.QGridLayout(left_container)
-        ctrl_grid.setContentsMargins(2, 1, 6, 4)
-        ctrl_grid.setSpacing(7)
-        ctrl_grid.setColumnStretch(0, 1)
-        ctrl_grid.setColumnStretch(1, 1)
-        left_scroll.setWidget(left_container)
-
-        # Row 0: Board Config | Relay Test
-        ctrl_grid.addWidget(self._build_board_card(), 0, 0)
-        ctrl_grid.addWidget(self._build_relay_card(), 0, 1)
-        # Row 1: Direct DAC / ADC (spans both columns)
-        ctrl_grid.addWidget(self._build_dac_adc_card(), 1, 0, 1, 2)
-        # Row 2: Sine Loopback Test (spans both columns)
-        ctrl_grid.addWidget(self._build_siggen_card(), 2, 0, 1, 2)
-        # Row 3: Device # Diagnostics (troubleshooting — expands cleanly on tall screens)
-        ctrl_grid.addWidget(self._build_device_diag_card(), 3, 0, 1, 2)
-        ctrl_grid.setRowStretch(3, 1)
+        # ── LEFT: side tabs, one control card per task ──
+        left_scroll = self._build_control_tabs()
 
         # ── RIGHT: vertical splitter — dominant plot (top) + Console/Self-Test tabs (bottom) ──
         v_splitter = QtWidgets.QSplitter(QtCore.Qt.Vertical)
@@ -1387,6 +1400,82 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._spin_amp.refused.connect(self._drive_refused)
         self._spin_dac_v.refused.connect(self._drive_refused)
         self._refresh_drive_controls()
+
+    # ── Left-hand side tabs ─────────────────────────────────────────────────
+    CONTROL_TABS = (
+        ("board", "Board", "Connect, boot and self-test the ADwin board"),
+        ("relays", "Relays", "Relay outputs and AF coil selection"),
+        ("dac_adc", "DAC / ADC", "Drive limit, direct DAC write and ADC read"),
+        ("sine", "Loopback", "Board-timed sine loopback capture"),
+        ("device_scan", "Device #", "Scan for the ADwin device number"),
+    )
+
+    def _build_control_tabs(self) -> QtWidgets.QWidget:
+        """Vertical tab strip on the left; each tab holds one existing control card."""
+        cards = {
+            "board": self._build_board_card(),
+            "relays": self._build_relay_card(),
+            "dac_adc": self._build_dac_adc_card(),
+            "sine": self._build_siggen_card(),
+            "device_scan": self._build_device_diag_card(),
+        }
+        panel = QtWidgets.QWidget()
+        panel.setObjectName("controlTabsPanel")
+        panel.setMaximumWidth(760)
+        lay = QtWidgets.QHBoxLayout(panel)
+        lay.setContentsMargins(2, 1, 6, 4)
+        lay.setSpacing(8)
+
+        self._control_nav = QtWidgets.QListWidget()
+        self._control_nav.setObjectName("sideTabs")
+        self._control_nav.setAccessibleName("Tester control sections")
+        self._control_nav.setFixedWidth(104)
+        self._control_nav.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self._control_nav.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self._control_nav.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Expanding)
+        self._control_stack = QtWidgets.QStackedWidget()
+        self._control_stack.setObjectName("sideTabPages")
+        self._control_pages: dict[str, _ControlTabPage] = {}
+        for key, title, tip in self.CONTROL_TABS:
+            item = QtWidgets.QListWidgetItem(title)
+            item.setData(QtCore.Qt.UserRole, key)
+            item.setToolTip(tip)
+            item.setSizeHint(QtCore.QSize(94, 40))
+            self._control_nav.addItem(item)
+            # Each page scrolls on its own only when the window is too short for its card.
+            page = _ControlTabPage()
+            page.setObjectName("panelScroll")
+            page.setWidgetResizable(True)
+            page.setFrameShape(QtWidgets.QFrame.NoFrame)
+            page.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+            page.setAccessibleName(f"{title} controls")
+            body = QtWidgets.QWidget()
+            body_lay = QtWidgets.QVBoxLayout(body)
+            body_lay.setContentsMargins(0, 0, 2, 2)
+            body_lay.setSpacing(0)
+            body_lay.addWidget(cards[key], 1 if key == "device_scan" else 0)
+            if key != "device_scan":
+                body_lay.addStretch(1)
+            page.setWidget(body)
+            self._control_stack.addWidget(page)
+            self._control_pages[key] = page
+        self._control_nav.currentRowChanged.connect(self._on_control_tab_changed)
+        keys = [key for key, *_ in self.CONTROL_TABS]
+        saved = self._cfg.controls_tab if self._cfg.controls_tab in keys else keys[0]
+        self._control_nav.setCurrentRow(keys.index(saved))
+        lay.addWidget(self._control_nav)
+        lay.addWidget(self._control_stack, 1)
+        return panel
+
+    def _on_control_tab_changed(self, row: int) -> None:
+        if 0 <= row < len(self.CONTROL_TABS):
+            self._control_stack.setCurrentIndex(row)
+            self._cfg.controls_tab = self.CONTROL_TABS[row][0]
+
+    def show_control_tab(self, key: str) -> None:
+        """Select a left-hand control tab by key (see CONTROL_TABS)."""
+        keys = [k for k, *_ in self.CONTROL_TABS]
+        self._control_nav.setCurrentRow(keys.index(key))
 
     # ── Readouts & always-visible safety controls ─────────────────────────
     def _build_readout_strip(self) -> QtWidgets.QFrame:
@@ -1754,7 +1843,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         grid.addWidget(lbl_dac_v, 0, 2)
         grid.addWidget(self._spin_dac_v, 0, 3)
         grid.addWidget(self._lbl_dac_range, 0, 4)
-        grid.addWidget(self._btn_write_dac, 0, 6)
+        grid.addWidget(self._btn_write_dac, 1, 0, 1, 6, QtCore.Qt.AlignRight)
 
         # Row 1: Direct ADC read
         lbl_adc_ch = QtWidgets.QLabel("ADC Ch:")
@@ -1777,10 +1866,10 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._btn_read_adc.clicked.connect(self._read_adc)
         self._booted_widgets.append(self._btn_read_adc)
 
-        grid.addWidget(lbl_adc_ch, 1, 0)
-        grid.addWidget(self._spin_adc_direct, 1, 1)
-        grid.addWidget(lbl_adc_range, 1, 2, 1, 3)
-        grid.addWidget(self._btn_read_adc, 1, 6)
+        grid.addWidget(lbl_adc_ch, 2, 0)
+        grid.addWidget(self._spin_adc_direct, 2, 1)
+        grid.addWidget(lbl_adc_range, 2, 2, 1, 3)
+        grid.addWidget(self._btn_read_adc, 3, 0, 1, 6, QtCore.Qt.AlignRight)
         grid.setColumnStretch(5, 1)
         layout.addLayout(grid)
 
@@ -1799,12 +1888,12 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         set_status_chip(warn, warn.text(), "warning")
         layout.addWidget(warn)
 
-        # Horizontal split: waveform parameters on the left, channels + run on the right
-        content_row = QtWidgets.QHBoxLayout()
-        content_row.setSpacing(14)
+        # Waveform parameters above channels + run control
+        content_row = QtWidgets.QVBoxLayout()
+        content_row.setSpacing(8)
         content_row.setContentsMargins(0, 2, 0, 0)
 
-        # ── Left: waveform parameters (form layout with readable units) ────
+        # ── Waveform parameters (form layout with readable units) ────
         left_form = QtWidgets.QFormLayout()
         left_form.setSpacing(4)
         left_form.setContentsMargins(0, 0, 0, 0)
@@ -1849,9 +1938,9 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._spin_iorate.setAccessibleName("ADwin IO rate in hertz, 1 to 50000")
         left_form.addRow("IO Rate:", self._spin_iorate)
 
-        content_row.addLayout(left_form, 1)
+        content_row.addLayout(left_form)
 
-        # ── Right: channels, sampling readout, run control & status ────────
+        # ── Channels, sampling readout, run control & status ────────
         right_vlay = QtWidgets.QVBoxLayout()
         right_vlay.setSpacing(5)
         right_vlay.setContentsMargins(0, 0, 0, 0)
@@ -1908,9 +1997,8 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._lbl_sig_status.setWordWrap(True)
         self._lbl_sig_status.setAccessibleName("Sine loopback status")
         right_vlay.addWidget(self._lbl_sig_status)
-        right_vlay.addStretch(1)
 
-        content_row.addLayout(right_vlay, 1)
+        content_row.addLayout(right_vlay)
         layout.addLayout(content_row)
 
         return frame
