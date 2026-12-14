@@ -78,12 +78,14 @@ from rapidpy_common.af_diagnostic_safety import (  # noqa: E402
     af_diagnostic_operation, recover_af_diagnostic, ManualAdwinDiagnostic,
     recover_af_diagnostic_by_boot,
 )
-from rapidpy_common.hardware_safety import HardwareSafetyError, HardwareSafetyStore, default_safety_path  # noqa: E402
+from rapidpy_common.hardware_safety import (  # noqa: E402
+    HardwareSafetyError, HardwareSafetyStore, default_safety_path, live_owner_message,
+)
 
 
 from rapidpy_common.relay_wiring import ROLE_LABELS, load_relay_wiring, preserve_relay_migration, relay_wiring_path
 from .relay_wizard import RelayWiringSetup
-from rapidpy_common.safety_ui import exec_with_closeout
+from rapidpy_common.safety_ui import exec_with_closeout, lock_app_instance
 
 
 LOOPBACK_WIRING_TEXT = (
@@ -755,6 +757,7 @@ class AdwinConnectWorker(QtCore.QThread):
         *,
         recover_outputs: bool = False,
         manual: ManualAdwinDiagnostic | None = None,
+        startup: bool = False,
     ) -> None:
         super().__init__(parent)
         self._cfg = cfg
@@ -762,6 +765,8 @@ class AdwinConnectWorker(QtCore.QThread):
         self._force_reboot = force_reboot
         self._recover_outputs = recover_outputs
         self._manual = manual
+        self._startup = startup
+        self.owner_blocked = False
         self.ctrl: AdwinAFController | None = None
         self.needs_close_verification = False
         self.verified_off = False
@@ -813,6 +818,15 @@ class AdwinConnectWorker(QtCore.QThread):
                 self.log_msg.emit("Boot completed. Verifying both DACs are at 0 V and all relays are off.")
         return version, path
 
+    def _blocked_by_owner(self, pending, *, include_current=False):
+        message = live_owner_message(pending, include_current=include_current)
+        if not message:
+            return False
+        self.owner_blocked = True
+        self.log_msg.emit(message)
+        self.failed.emit(message, "Retry")
+        return True
+
     def run(self) -> None:
         retry_label = "Recover now"
         driver_loaded = False
@@ -828,6 +842,8 @@ class AdwinConnectWorker(QtCore.QThread):
                     self.log_msg.emit(f"Held outputs could not be verified. Checking board recovery: {exc}")
 
             pending = store.pending()
+            if self._blocked_by_owner(pending, include_current=self._startup):
+                return
             if pending is not None and pending["family"] != "af_diagnostic":
                 message = "Recover the unfinished operation in RAPID main, then retry here."
                 self.log_msg.emit(message)
@@ -869,6 +885,13 @@ class AdwinConnectWorker(QtCore.QThread):
                     self.log_msg.emit(f"Recovered unfinished operation at {self.recovered_at}.")
             self.connected.emit(version, used_file)
         except Exception as exc:
+            if isinstance(exc, HardwareSafetyError) and driver_loaded:
+                # A different app may have taken the lease during the probe.
+                try:
+                    if self._blocked_by_owner(store.pending()):
+                        return
+                except HardwareSafetyError:
+                    pass  # Preserve the original failure if the journal is unreadable.
             detail = str(exc)
             code = self._error_code(exc)
             if code in (11, 3000):
@@ -908,6 +931,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._drive_mode = LIMITED_MODE
         self._ctrl: Optional[AdwinAFController] = None
         self._connect_worker: AdwinConnectWorker | None = None
+        self._owner_blocked = False
         self._close_controller: AdwinAFController | None = None
         self._session_controllers = {}
         self._relay_setup = None
@@ -976,6 +1000,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             parent=self,
             recover_outputs=recover_outputs,
             manual=manual,
+            startup=startup or self._owner_blocked,
         )
         worker.log_msg.connect(self._log)
         worker.connected.connect(self._on_connected)
@@ -988,6 +1013,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
     @QtCore.Slot(int, str)
     def _on_connected(self, ver: int, btl_path: str) -> None:
         worker = self._connect_worker
+        self._owner_blocked = False
         self._ctrl = self._close_controller = worker.ctrl
         self._session_controllers[worker.ctrl.board.board_num] = worker.ctrl
         self._booted = True
@@ -1007,6 +1033,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
     @QtCore.Slot(str, str)
     def _on_connect_failed(self, reason: str, action: str) -> None:
         worker = self._connect_worker
+        self._owner_blocked = worker.owner_blocked
         self._ctrl = worker.ctrl
         if worker.needs_close_verification:
             self._close_controller = worker.ctrl
@@ -1049,10 +1076,11 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
 
     def _set_manual_binding_controls(self) -> None:
         available = not self._has_active_work() and not self._close_after_cleanup
+        self._btn_board_retry.setEnabled(available)
+        available = available and not self._owner_blocked
         for widget in (self._spin_board, self._edit_btl, self._btn_browse_btl, self._chk_force_reboot, self._btn_boot):
             widget.setEnabled(available and not self._outputs_owned())
         self._btn_recover_outputs.setEnabled(available)
-        self._btn_board_retry.setEnabled(available)
         self._btn_diag_scan.setEnabled(available)
         self._update_device_diag_buttons()
 
@@ -1142,7 +1170,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
 
     def _update_hw_enabled(self) -> None:
         available = not self._has_active_work() and not self._close_after_cleanup
-        enabled = self._ctrl is not None and available
+        enabled = self._ctrl is not None and available and not self._owner_blocked
         booted = enabled and self._booted
         for w in self._hw_widgets:
             w.setEnabled(enabled)
@@ -2110,7 +2138,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
 
     def _update_device_diag_buttons(self) -> None:
         self._btn_diag_apply.setEnabled(
-            self._tbl_diag.currentRow() >= 0 and not self._outputs_owned()
+            self._tbl_diag.currentRow() >= 0 and not self._outputs_owned() and not self._owner_blocked
             and not self._has_active_work() and not self._close_after_cleanup
         )
 
@@ -3065,8 +3093,11 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
 def main() -> int:
     from rapidpy_common.af_history import start_history_writer
 
-    start_history_writer()
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+    lock = lock_app_instance("adwin_comms")
+    if lock is None:
+        return 1
+    start_history_writer()
     apply_window_bounds_guard(app)
     apply_glassmorphism_theme(app)
     assets_dir = Path(__file__).resolve().parent.parent / "assets"
