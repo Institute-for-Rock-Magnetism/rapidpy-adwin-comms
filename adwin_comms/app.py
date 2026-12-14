@@ -1458,8 +1458,8 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         frame, layout = self._card("Relay Test (Digital Outputs)")
 
         info = QtWidgets.QLabel(
-            "When the board is ready, select a coil or toggle individual bits.\n"
-            "Verify physically by watching the relay box LEDs."
+            "These switches use the saved relay roles and polarity. "
+            "For one-bit HIGH/LOW tests, open Relay Wiring Setup and watch the relay box."
         )
         info.setWordWrap(True)
         info.setObjectName("hint")
@@ -1493,6 +1493,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             layout.addWidget(button)
 
         setup = QtWidgets.QPushButton("Relay Wiring Setup...")
+        setup.setToolTip("Test raw outputs separately, record engagement levels and save shared station wiring.")
         setup.clicked.connect(self._open_relay_wiring_setup)
         self._booted_widgets.append(setup)
         layout.addWidget(setup)
@@ -2115,7 +2116,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
                 self._continue_close()
             if accepted:
                 self._reload_relay_board()
-                self._log("Station relay wiring confirmed and saved.")
+                self._log("Station relay wiring confirmed and saved. Verify all relays are released at the box.")
             if setup.outputs_verified_off:
                 self._show_outputs_off()
             else:
@@ -2128,9 +2129,12 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         btn = self._relay_btns[bit]
         label = self._relay_label(bit)
         is_on = btn.isChecked()
-        state = "ON" if is_on else "OFF"
+        state = "Engaged" if is_on else "Released"
         if self._digout_state is None or self._wiring is None:
             state = "Unknown"
+        else:
+            level = "HIGH" if self._digout_state & (1 << bit) else "LOW"
+            state = f"{state} · {level}"
         btn.setText(f"Bit {bit} - {label}\n{state}")
         btn.setAccessibleName(f"Relay bit {bit}: {label}, {state}")
 
