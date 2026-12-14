@@ -34,6 +34,7 @@ class RelayWiringSetup(QtWidgets.QDialog):
         self._controller = controller
         self._manual = ManualAdwinDiagnostic(controller)
         self._current = wiring
+        self._proposal = None
         self._cap = drive_cap
         self._worker = None
         self._cancel_requested = False
@@ -72,6 +73,10 @@ class RelayWiringSetup(QtWidgets.QDialog):
         self._page(f"Board ready. Limited drive cap is {self._cap:g} V.\n"
                    "Stop sine output and set both DACs to 0 V. The tester will verify outputs off. "
                    "Keep amplifier drive disabled throughout setup.")
+        initial = self._current or RelayWiring()
+        self._table = RelayRoleTable(initial.roles, self, active_low=initial.active_low)
+        self._body.addWidget(self._table)
+        self._body.addWidget(QtWidgets.QLabel("Set the engagement level before testing any output."))
         amplifier_off = QtWidgets.QCheckBox("I have switched amplifier drive off")
         self._body.addWidget(amplifier_off)
         start = self._button("Identify each output", lambda: self._start(False))
@@ -86,16 +91,20 @@ class RelayWiringSetup(QtWidgets.QDialog):
         return self._manual.write(dict(action=action, drive_mode="limited", drive_limit_v=self._cap, **details),
                                   operation)
 
-    def _word(self, word):
-        def write():
-            self._controller.set_digout(word)
-            if self._controller.get_digout() != word:
-                raise AdwinError(f"Relay readback did not match word {word}.")
-            return word
-
-        return self._write("wiring_setup_relay_word", write, word=word)
+    def _word(self, logical):
+        wiring = self._proposal
+        word = wiring.physical_word(logical)
+        return self._write("wiring_setup_relay_word",
+                           lambda: self._controller.test_relay_setup_bit(wiring, logical),
+                           word=word, **wiring.evidence(word))
 
     def _start(self, quick):
+        try:
+            self._proposal = RelayWiring(self._table.roles(), active_low=self._table.active_low())
+        except ValueError as exc:
+            self._error.setText(str(exc))
+            return
+
         def initialize():
             self._controller.verify_relay_setup_ready(require_zero=False)
 
@@ -103,13 +112,15 @@ class RelayWiringSetup(QtWidgets.QDialog):
                 self._controller.verify_relay_setup_ready()
                 if _station_file() != self._initial_file:
                     raise AdwinError("Station wiring changed. Start Relay Wiring Setup again.")
-                if self._controller.get_digout() != 0:
-                    raise AdwinError("All digital outputs must read zero before setup.")
-                return 0
+                word = self._controller.get_digout()
+                if word != self._proposal.safe_off_word:
+                    raise AdwinError("All relays must read off before setup.")
+                return self._proposal.evidence(word)
 
-            self._write("wiring_setup_preflight", verify, amplifier_drive_off_attested=True)
+            self._write("wiring_setup_preflight", verify, amplifier_drive_off_attested=True,
+                        wiring=self._proposal.to_dict())
 
-        self._run(initialize, lambda: self._confirmation(self._current) if quick else self._identify())
+        self._run(initialize, lambda: self._confirmation(self._proposal) if quick else self._identify())
 
     def _identify(self):
         self._roles = []
@@ -143,14 +154,14 @@ class RelayWiringSetup(QtWidgets.QDialog):
 
     def _review(self):
         self._page("Review the roles observed at the relay box.")
-        table = RelayRoleTable(self._roles, self)
+        table = RelayRoleTable(self._roles, self, active_low=self._proposal.active_low)
         table.setEnabled(False)
         self._body.addWidget(table)
         try:
             unknown = ", ".join(str(bit) for bit, role in enumerate(self._roles) if role == "unknown")
             if unknown:
                 raise ValueError(f"Re-test the unknown relay outputs (bits {unknown}) before confirming wiring.")
-            proposal = RelayWiring(table.roles())
+            proposal = RelayWiring(table.roles(), active_low=self._proposal.active_low)
         except ValueError as exc:
             self._error.setText(str(exc))
         else:
@@ -159,8 +170,9 @@ class RelayWiringSetup(QtWidgets.QDialog):
         self._button("Identify outputs again", self._identify)
 
     def _confirmation(self, wiring):
+        self._proposal = wiring
         self._page("Keep amplifier drive off. Verify the roles at the relay box.")
-        table = RelayRoleTable(wiring.roles, self)
+        table = RelayRoleTable(wiring.roles, self, active_low=wiring.active_low)
         table.setEnabled(False)
         self._body.addWidget(table)
         self._body.addWidget(QtWidgets.QLabel(wiring_words(wiring)))
@@ -180,7 +192,7 @@ class RelayWiringSetup(QtWidgets.QDialog):
             if _station_file() != self._initial_file:
                 raise AdwinError("Station wiring changed. Start Relay Wiring Setup again.")
             self._write("wiring_setup_select_coil", lambda: self._controller.confirm_relay_wiring_selection(wiring, coil),
-                        coil=coil, wiring=wiring.to_dict())
+                        coil=coil, wiring=wiring.to_dict(), **wiring.evidence(getattr(wiring, coil + "_word")))
 
         def ask():
             self._page(f"Does the relay box show ONLY the {coil} coil connected?")

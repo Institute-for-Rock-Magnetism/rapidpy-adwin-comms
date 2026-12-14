@@ -491,7 +491,8 @@ class SelfTestWorker(QtCore.QObject):
                 # ── Test 2: Board communication / digital-I/O readiness ───────────
                 def t_ver():
                     ver = self._ctrl.test_version()
-                    dig = self._ctrl.get_digout() & 0x3F
+                    dig = self._ctrl.get_digout()
+                    self._observations.append(self._ctrl.board.output_wiring.evidence(dig))
                     if ver != 0:
                         return True, f"Test_Version={ver}; Get_Digout=0x{dig:02X}"
                     return True, f"Test_Version=0; digital I/O still responds (Get_Digout=0x{dig:02X})"
@@ -509,6 +510,7 @@ class SelfTestWorker(QtCore.QObject):
                 def t_digout():
                     self._ctrl.board.require_confirmed_wiring()
                     words = [self._ctrl.set_af_relays(coil) for coil in ("axial", "transverse", "off")]
+                    self._observations.extend(self._ctrl.board.output_wiring.evidence(word) for word in words)
                     return True, "Verified words " + ", ".join(str(word) for word in words)
                 total += 1
                 if self._step("Digout set/get", t_digout):
@@ -682,6 +684,7 @@ class AdwinConnectWorker(QtCore.QThread):
         self.ctrl: AdwinAFController | None = None
         self.needs_close_verification = False
         self.verified_off = False
+        self.probed_word = None
         self.recovered_at = ""
 
     @staticmethod
@@ -701,6 +704,7 @@ class AdwinConnectWorker(QtCore.QThread):
         word = ctrl.get_digout()
         if not 0 <= word <= 63:
             raise AdwinError("The board returned an unsupported digital output word.")
+        self.probed_word = word
         self.log_msg.emit(f"The board is responding (version {version}, relay word 0x{word:02X}).")
         return version
 
@@ -721,9 +725,10 @@ class AdwinConnectWorker(QtCore.QThread):
                 self.log_msg.emit(f"Booting the configured board with {path}.")
                 ctrl.boot_board()
                 version, word = ctrl.test_version(), ctrl.get_digout()
-                if not 0 <= word <= 63:
-                    raise AdwinError("Boot returned an unsupported digital output word.")
-                observations.append({"version": version, "digital_word": word})
+                wiring = board.output_wiring
+                observations.append({"version": version, "digital_word": word, **wiring.evidence(word)})
+                if word != wiring.safe_off_word:
+                    raise AdwinError("Boot relay-off readback did not match.")
                 self.log_msg.emit("Boot completed. Verifying both DACs are at 0 V and all relays are off.")
         return version, path
 
@@ -844,7 +849,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._close_verified = False
         self._close_anyway = False
         self._close_prompt_open = False
-        self._digout_state: int = 0  # tracked locally
+        self._digout_state: int | None = None  # Last physical word, unknown until readback
 
         self._capture: AdwinDenseCaptureResult | None = None
         self._cursor_time: float | None = None
@@ -910,6 +915,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         if worker.verified_off:
             self._show_outputs_off(worker.recovered_at)
         else:
+            self._set_relay_state(worker.probed_word)
             self._set_boot_status("Board ready", "ready")
         if btl_path:
             self._edit_btl.setText(btl_path)
@@ -924,6 +930,9 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         if worker.needs_close_verification:
             self._close_controller = worker.ctrl
             self._session_controllers[worker.ctrl.board.board_num] = worker.ctrl
+        recovery = getattr(self._ctrl, "last_safe_field_recovery", None)
+        word = recovery.get("relay_readback") if isinstance(recovery, dict) else None
+        self._set_relay_state(word if type(word) is int and 0 <= word <= 63 else None)
         self._show_recovery_needed(reason.splitlines()[0], action)
 
     def _show_recovery_needed(self, reason: str, action: str = "Recover now") -> None:
@@ -1013,11 +1022,17 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         limit_v = self._drive_limit_v()
         request = dict(request, drive_mode=self._drive_mode, drive_limit_v=limit_v)
         manual = self._manual_diagnostic if self._outputs_owned() else None
-        word = request.get("word", self._digout_state if manual else 0)
+        try:
+            wiring = self._ctrl.board.output_wiring
+        except AdwinError as exc:
+            self._show_recovery_needed(str(exc))
+            return
+        word = request.get("word", self._digout_state if manual else wiring.safe_off_word)
+        request.update(wiring.evidence(word))
         voltages = self._manual_dac_voltages.copy() if manual else {}
         if "channel" in request:
             voltages[request["channel"]] = request["voltage"]
-        all_off = word == 0 and not any(voltages.values())
+        all_off = word == wiring.safe_off_word and not any(voltages.values())
 
         if all_off:
             write = manual.close if manual else lambda: recover_af_diagnostic(self._ctrl)
@@ -1271,7 +1286,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
     def _build_readout_strip(self) -> QtWidgets.QFrame:
         strip = TelemetryStrip()
 
-        self._lbl_digout = QtWidgets.QLabel("Digout: 0x00")
+        self._lbl_digout = QtWidgets.QLabel("Digout: unknown")
         self._lbl_digout.setObjectName("digoutBadge")
         self._lbl_digout.setAccessibleName("Digital output hex word")
         strip.add_widget("DIGITAL OUTPUTS", self._lbl_digout)
@@ -2060,12 +2075,12 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         return ROLE_LABELS[self._wiring.roles[bit]] if self._wiring is not None else "Unknown role"
 
     def _refresh_wiring_controls(self):
-        self._wiring = self._read_relay_wiring()
+        self._wiring = self._ctrl.board.wiring if self._outputs_owned() else self._read_relay_wiring()
         self._wiring_banner.setVisible(self._wiring is None or not self._wiring.confirmed)
         for coil in ("axial", "transverse"):
             suffix = f" (bits {relay_mask_bits(getattr(self._wiring, coil + '_mask'))})" if self._wiring else ""
             self._wiring_presets[coil].setText(f"Select {coil.title()} AF{suffix}")
-        self._refresh_relay_buttons()
+        self._set_relay_state(self._digout_state)
 
     def _reload_relay_board(self):
         self._refresh_wiring_controls()
@@ -2114,6 +2129,8 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         label = self._relay_label(bit)
         is_on = btn.isChecked()
         state = "ON" if is_on else "OFF"
+        if self._digout_state is None or self._wiring is None:
+            state = "Unknown"
         btn.setText(f"Bit {bit} - {label}\n{state}")
         btn.setAccessibleName(f"Relay bit {bit}: {label}, {state}")
 
@@ -2158,9 +2175,16 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         if not self._booted or self._ctrl is None or self._has_active_work() or self._close_after_cleanup:
             return
         self._reload_relay_board()
-        word = self._digout_state if self._outputs_owned() else 0
+        if self._wiring is None:
+            self._log("Cannot switch relays without valid station wiring.")
+            return
+        wiring = self._ctrl.board.output_wiring
+        logical = wiring.logical_mask(self._digout_state) if self._outputs_owned() else 0
         mask = 1 << bit
-        target = word | mask if checked else word & ~mask
+        logical = logical | mask if checked else logical & ~mask
+        if wiring.roles[bit] == "af_common":
+            logical &= ~(wiring.coil_specific("axial") | wiring.coil_specific("transverse"))
+        target = wiring.physical_word(logical)
 
         label = self._relay_label(bit)
         self._write_relay_word(target, f"Bit {bit} ({label}) → {'ON' if checked else 'OFF'}  (word=0x{target:02X})")
@@ -2176,8 +2200,13 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             except AdwinError as exc:
                 self._log(str(exc))
                 return
-        masks = {"axial": board.axial_relay_mask, "transverse": board.trans_relay_mask, "off": 0}
-        target = masks[coil]
+        try:
+            wiring = board.output_wiring
+        except AdwinError as exc:
+            self._show_recovery_needed(str(exc))
+            return
+        target = {"axial": wiring.axial_word, "transverse": wiring.transverse_word,
+                  "off": wiring.safe_off_word}[coil]
         message = "All relays verified off" if coil == "off" else f"{coil.title()} AF selected (word {target})"
         self._write_relay_word(target, message, coil=None if coil == "off" else coil)
 
@@ -2195,17 +2224,26 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
 
         self._manual_write({"action": "digital_output", "word": target}, write, message)
 
-    def _set_relay_state(self, word: int) -> None:
+    def _set_relay_state(self, word: int | None) -> None:
         self._digout_state = word
-        self._lbl_digout.setText(f"Digout: 0x{word:02X}")
+        logical = self._wiring.logical_mask(word) if word is not None and self._wiring is not None else 0
+        self._lbl_digout.setText(f"Digout: 0x{word:02X}" if word is not None else "Digout: unknown")
         for bit, btn in enumerate(self._relay_btns):
             with QtCore.QSignalBlocker(btn):
-                btn.setChecked(bool(word & (1 << bit)))
+                btn.setChecked(bool(logical & (1 << bit)))
         self._refresh_relay_buttons()
 
     def _show_outputs_off(self, recovered_at: str = "") -> None:
         self._manual_dac_voltages.clear()
-        self._set_relay_state(0)
+        controller = self._ctrl or self._close_controller
+        if controller is not None:
+            recovery = getattr(controller, "last_safe_field_recovery", None)
+            expected = controller.board.output_wiring.safe_off_word
+            word = recovery.get("relay_readback") if isinstance(recovery, dict) else expected
+            self._set_relay_state(word)
+            if word != expected or self._wiring is None or word != self._wiring.safe_off_word:
+                self._show_recovery_needed("Relay readback differs from saved wiring. Check Relay Wiring Setup.")
+                return
         status = "Board ready · Outputs verified off"
         if recovered_at:
             status += f" · Recovered unfinished operation at {recovered_at}"
@@ -2217,15 +2255,13 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             return
         try:
             raw_val = self._ctrl.get_digout()
-            val = raw_val & 0x3F
-            self._set_relay_state(val)
-            if raw_val != val:
-                self._log(
-                    f"Read digout → raw 0x{raw_val:02X}; using relay bits 0..5 only → 0x{val:02X}"
-                )
-            else:
-                self._log(f"Read digout → 0x{val:02X} (binary: {val:08b})")
-        except AdwinError as exc:
+            wiring = self._ctrl.board.output_wiring
+            logical = wiring.logical_mask(raw_val)
+            self._set_relay_state(raw_val)
+            self._log(f"Read digout 0x{raw_val:02X} (engaged mask 0x{logical:02X})")
+            if self._outputs_owned():
+                self._manual_diagnostic.observe(wiring.evidence(raw_val))
+        except (AdwinError, ValueError) as exc:
             self._log(f"[ERROR] {exc}")
 
     def _all_relays_off(self) -> None:
@@ -2244,6 +2280,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             self._drive_refused(str(exc))
             return
         self.statusBar().clearMessage()
+        self._reload_relay_board()
 
         self._manual_write(
             {"action": "dac_output", "channel": ch, "voltage": v},
@@ -2294,6 +2331,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
 
     def _start_sine_loopback(self, freq, amp, dur, io_rate, dac_ch, adc_ch, process_file) -> None:
         points_per_cycle = io_rate / max(freq, 0.1)
+        self._reload_relay_board()
         self._ctrl.board.process_file = process_file
 
         # Clear old data
