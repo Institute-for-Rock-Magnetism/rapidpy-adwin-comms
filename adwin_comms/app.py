@@ -34,6 +34,7 @@ from rapidpy_common.adwin_af import (  # noqa: E402
     AdwinBoardConfig,
     AdwinDenseCaptureRequest,
     AdwinDenseCaptureResult,
+    AdwinDenseCaptureStopped,
     AdwinError,
     AdwinRelayInterlockError,
     _find_adwin_btl_folder,
@@ -91,6 +92,7 @@ LOOPBACK_WIRING_TEXT = (
 )
 FULL_RANGE_WIRING = "For full range, unplug the station cable and fit the DAC-to-ADC loopback jumpers."
 DEFAULT_DRIVE_LIMIT_V = 1.0
+COIL_LOOPBACK_MAX_V = 0.8
 MIN_DRIVE_LIMIT_V = 0.05
 MAX_DRIVE_LIMIT_V = 9.999
 LIMITED_MODE = "amplifier_connected"
@@ -323,10 +325,19 @@ def _default_process_file() -> str:
 # ---------------------------------------------------------------------------
 # Sine loopback worker (background thread)
 # ---------------------------------------------------------------------------
+def _coil_word(wiring, coil):
+    return {"off": wiring.safe_off_word, "axial": wiring.axial_word, "transverse": wiring.transverse_word}[coil]
+
+
+def _sine_limit(limit_v, coil):
+    return min(limit_v, MAX_DRIVE_LIMIT_V if coil == "off" else COIL_LOOPBACK_MAX_V)
+
+
 class SineLoopbackWorker(QtCore.QObject):
     """Runs a board-timed dense sine capture using the legacy ADwin process."""
 
     capture_ready = QtCore.Signal(object)
+    run_log = QtCore.Signal(str)
     finished = QtCore.Signal()
     settled = QtCore.Signal()
     failed = QtCore.Signal(str)
@@ -343,6 +354,7 @@ class SineLoopbackWorker(QtCore.QObject):
         parent: QtCore.QObject | None = None,
         *, history_warning=None, firmware_version=None,
         drive_limit_v: float = DEFAULT_DRIVE_LIMIT_V, drive_mode: str = LIMITED_MODE,
+        active_coil: str = "off",
     ) -> None:
         super().__init__(parent)
         self._ctrl = ctrl
@@ -355,36 +367,105 @@ class SineLoopbackWorker(QtCore.QObject):
         self._stop = False
         self._history_warning = history_warning
         self._firmware_version = firmware_version
-        self._drive_limit_v = drive_limit_v
+        self._active_coil = active_coil
+        self._drive_limit_v = _sine_limit(drive_limit_v, active_coil)
         self._drive_mode = drive_mode
+        self._verified_word = None
+        self.held_outputs = None
+        self.relay_readback = None
+        self.cleanup_readback = None
+        self.stopped_cleanly = False
 
     def stop(self) -> None:
         self._stop = True
 
+    def _relay_verified(self, word):
+        # set_af_relays returns only after the complete physical word matches.
+        self._verified_word = word
+        self.relay_readback = word
+
+    def _capture(self, request):
+        try:
+            return run_observed(self._ctrl, self._ctrl.run_dense_loopback, request, source="adwin_comms",
+                                operation="sine_loopback", should_stop=lambda: self._stop,
+                                relay_verified=self._relay_verified, warning=self._history_warning,
+                                firmware_version=self._firmware_version)
+        except AdwinDenseCaptureStopped:
+            if not self._stop:
+                raise
+            return None
+
+    def _capture_with_coil(self, request, plan):
+        # Keep the original lease and journal pending until Recover, the next
+        # diagnostic or closeout. Any exception inside write runs full cutoff.
+        manual = ManualAdwinDiagnostic(self._ctrl)
+        result = None
+
+        def capture_and_verify():
+            nonlocal result
+            self._ctrl.board.require_confirmed_wiring()
+            wiring = self._ctrl.board.output_wiring
+            expected = _coil_word(wiring, request.active_coil)
+            result = self._capture(request)
+            self._ctrl.recover_safe_field(clear_relays=False)
+            recovery = self._ctrl.last_safe_field_recovery
+            if recovery.get("outputs_zero_confirmed") is not True:
+                raise AdwinError("Loopback DAC zero was not verified.")
+            self._ctrl.board.require_confirmed_wiring()
+            self.relay_readback = self._ctrl.get_digout()
+            evidence = wiring.evidence(self.relay_readback)
+            if self.relay_readback != expected:
+                raise AdwinError(f"Loopback relay readback 0x{self.relay_readback:02X} differs from 0x{expected:02X}.")
+            return {"capture": asdict(result) if result is not None else None,
+                    "stopped": self._stop, "zero_check": recovery, **evidence}
+
+        manual.write(plan, capture_and_verify)
+        self.held_outputs = manual
+        return result
+
     @QtCore.Slot()
     def run(self) -> None:
+        previous_recovery = getattr(self._ctrl, "last_safe_field_recovery", None)
         try:
             if self._stop:
                 raise InterruptedError("Loopback cancelled before output initialization.")
+            if self._active_coil != "off" and self._drive_mode != LIMITED_MODE:
+                raise AdwinError("Coil selection requires Amplifier connected mode.")
             check_drive_limit(self._amp, self._drive_limit_v)
             request = AdwinDenseCaptureRequest(
                 sine_freq_hz=self._freq, amplitude_v=self._amp, io_rate_hz=self._io_rate,
                 duration_s=self._duration, dac_chan=self._dac_chan, adc_chan=self._adc_chan,
+                active_coil=self._active_coil,
             )
             plan = {"action": "sine_loopback", "request": asdict(request),
                     "drive_limit_v": self._drive_limit_v, "drive_mode": self._drive_mode}
-            with af_diagnostic_operation(self._ctrl, plan) as observations:
-                result = run_observed(self._ctrl, self._ctrl.run_dense_loopback, request, source="adwin_comms",
-                                      operation="sine_loopback", should_stop=lambda: self._stop,
-                                      warning=self._history_warning, firmware_version=self._firmware_version)
-                observations.append({"capture": asdict(result)})
+            if self._active_coil == "off":
+                with af_diagnostic_operation(self._ctrl, plan) as observations:
+                    result = self._capture(request)
+                    observations.append({"capture": asdict(result) if result is not None else None,
+                                         "stopped": self._stop})
+            else:
+                result = self._capture_with_coil(request, plan)
             if self._stop:
-                raise InterruptedError("Loopback stopped; output cleanup verified.")
+                self.stopped_cleanly = True
+                self.failed.emit("Loopback stopped; output cleanup verified.")
+                return
             self.capture_ready.emit(result)
             self.finished.emit()
         except Exception as exc:  # noqa: BLE001
+            recovery = getattr(self._ctrl, "last_safe_field_recovery", None)
+            if isinstance(recovery, dict) and recovery is not previous_recovery:
+                word = recovery.get("relay_readback")
+                if type(word) is int and 0 <= word <= 63:
+                    self.cleanup_readback = word
             self.failed.emit(str(exc))
         finally:
+            def describe(word):
+                return f"0x{word:02X}" if type(word) is int else "unverified"
+
+            self.run_log.emit(f"Sine loopback coil={self._active_coil} written={describe(self._verified_word)} "
+                              f"readback={describe(self.relay_readback)} "
+                              f"mode={self._drive_mode} amplitude={self._amp:g} V")
             self.settled.emit()
 
 
@@ -985,6 +1066,8 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
 
         def released():
             self._show_outputs_off()
+            if not self._booted:
+                return
             self._log("Released held outputs (verified off)")
             if not self._close_after_cleanup:
                 start_diagnostic()
@@ -1068,6 +1151,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._btn_wiring_setup_warning.setEnabled(booted)
         self._combo_drive_mode.setEnabled(available)
         self._spin_drive_limit.setEnabled(available)
+        self._combo_sig_coil.setEnabled(booted and self._drive_mode == LIMITED_MODE)
         self._set_manual_binding_controls()
 
     def _drive_limit_v(self) -> float:
@@ -1084,7 +1168,9 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             self._combo_drive_mode.setCurrentIndex(int(full_range))
             self._spin_drive_limit.setValue(self._cfg.amp_connected_max_v)
         self._spin_dac_v.set_drive_range(-limit_v, limit_v)
-        self._spin_amp.set_drive_range(0.001, min(limit_v, MAX_DRIVE_LIMIT_V))
+        if full_range:
+            self._combo_sig_coil.setCurrentIndex(0)
+        self._update_sig_coil()
         self._lbl_dac_range.setText(f"±{limit_v:g} V")
         set_status_chip(self._lbl_drive_mode, FULL_RANGE_LABEL if full_range else self._limited_mode_label(),
                         "warning" if full_range else "ready")
@@ -1125,13 +1211,20 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             self.statusBar().clearMessage()
             self._refresh_drive_controls()
             if mode != old_mode:
+                if mode == LIMITED_MODE:
+                    self._set_relay_state(self._digout_state)
                 self._log(f"Drive limit mode: {self._lbl_drive_mode.text()}")
             if cap_v != old_cap:
                 self._log(f"Amplifier-connected drive cap changed from {old_cap:g} V to {cap_v:g} V.")
                 _save_config(self._cfg)
+            self._update_hw_enabled()
 
         held_above_cap = mode == LIMITED_MODE and any(abs(v) > cap_v for v in self._manual_dac_voltages.values())
-        if not held_above_cap:
+        entering_full_with_relays = (
+            mode == FULL_RANGE_MODE and self._drive_mode != mode and self._outputs_owned()
+            and (self._wiring is None or self._digout_state != self._wiring.safe_off_word)
+        )
+        if not held_above_cap and not entering_full_with_relays:
             apply()
         elif self._outputs_owned():
             self._prepare_output_operation(apply)
@@ -1231,6 +1324,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
 
         self._spin_amp.refused.connect(self._drive_refused)
         self._spin_dac_v.refused.connect(self._drive_refused)
+        self._refresh_wiring_controls()
         self._refresh_drive_controls()
         self._update_hw_enabled()
 
@@ -1497,7 +1591,6 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         setup.clicked.connect(self._open_relay_wiring_setup)
         self._booted_widgets.append(setup)
         layout.addWidget(setup)
-        self._refresh_wiring_controls()
 
         self._btn_read_dig = QtWidgets.QPushButton("Read State")
         self._btn_read_dig.setObjectName("compactBtn")
@@ -1730,6 +1823,20 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._spin_iorate.setMinimumWidth(108)
         self._spin_iorate.setAccessibleName("ADwin IO rate in hertz, 1 to 50000")
         left_form.addRow("IO Rate:", self._spin_iorate)
+
+        self._combo_sig_coil = QtWidgets.QComboBox()
+        self._combo_sig_coil.setAccessibleName("Sine loopback coil")
+        self._combo_sig_coil.addItem("None (relays released)", "off")
+        self._combo_sig_coil.addItem("Axial AF", "axial")
+        self._combo_sig_coil.addItem("Transverse AF", "transverse")
+        self._combo_sig_coil.setToolTip(
+            "A selected coil stays engaged after a clean run or stop. Use Recover Outputs Off to release it. "
+            "Full range requires None."
+        )
+        self._lbl_sig_word = QtWidgets.QLabel()
+        self._lbl_sig_word.setAccessibleName("Expected relay word")
+        self._combo_sig_coil.currentIndexChanged.connect(self._update_sig_coil)
+        left_form.addRow("Coil:", self._row(self._combo_sig_coil, self._lbl_sig_word))
 
         content_row.addLayout(left_form)
 
@@ -2076,12 +2183,14 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         return ROLE_LABELS[self._wiring.roles[bit]] if self._wiring is not None else "Unknown role"
 
     def _refresh_wiring_controls(self):
+        previous = self._wiring
         self._wiring = self._ctrl.board.wiring if self._outputs_owned() else self._read_relay_wiring()
         self._wiring_banner.setVisible(self._wiring is None or not self._wiring.confirmed)
         for coil in ("axial", "transverse"):
             suffix = f" (bits {relay_mask_bits(getattr(self._wiring, coil + '_mask'))})" if self._wiring else ""
             self._wiring_presets[coil].setText(f"Select {coil.title()} AF{suffix}")
-        self._set_relay_state(self._digout_state)
+        if previous != self._wiring:
+            self._set_relay_state(self._digout_state)
 
     def _reload_relay_board(self):
         self._refresh_wiring_controls()
@@ -2209,8 +2318,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         except AdwinError as exc:
             self._show_recovery_needed(str(exc))
             return
-        target = {"axial": wiring.axial_word, "transverse": wiring.transverse_word,
-                  "off": wiring.safe_off_word}[coil]
+        target = _coil_word(wiring, coil)
         message = "All relays verified off" if coil == "off" else f"{coil.title()} AF selected (word {target})"
         self._write_relay_word(target, message, coil=None if coil == "off" else coil)
 
@@ -2236,6 +2344,23 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             with QtCore.QSignalBlocker(btn):
                 btn.setChecked(bool(logical & (1 << bit)))
         self._refresh_relay_buttons()
+        coil = "off"
+        if self._drive_mode == LIMITED_MODE and self._wiring is not None:
+            if logical == self._wiring.axial_mask:
+                coil = "axial"
+            elif logical == self._wiring.transverse_mask:
+                coil = "transverse"
+        with QtCore.QSignalBlocker(self._combo_sig_coil):
+            self._combo_sig_coil.setCurrentIndex(self._combo_sig_coil.findData(coil))
+        self._update_sig_coil()
+
+    def _update_sig_coil(self):
+        coil = self._combo_sig_coil.currentData()
+        word = f"0x{_coil_word(self._wiring, coil):02X}" if self._wiring else "unknown"
+        self._lbl_sig_word.setText(f"Word {word}")
+        limit = _sine_limit(self._drive_limit_v(), coil)
+        self._spin_amp.set_drive_range(0.001, limit)
+        self._spin_amp.setToolTip(f"Maximum sine amplitude {limit:g} V. Coil ramp limits also apply.")
 
     def _show_outputs_off(self, recovered_at: str = "") -> None:
         self._manual_dac_voltages.clear()
@@ -2313,9 +2438,13 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         if self._ctrl is None or not self._booted:
             return
 
+        # Releasing held manual outputs refreshes the readback to off.
+        # Snapshot the operator's choice and wiring before that async step.
+        coil = self._combo_sig_coil.currentData()
+        wiring = self._wiring
         freq = self._spin_freq.value()
         try:
-            amp = self._spin_amp.requested_voltage(min(self._drive_limit_v(), MAX_DRIVE_LIMIT_V))
+            amp = self._spin_amp.requested_voltage(_sine_limit(self._drive_limit_v(), coil))
         except AdwinError as exc:
             self._drive_refused(str(exc))
             return
@@ -2330,12 +2459,16 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             self._log("[ERROR] Dense ADwin process file not found: VB6/ADwin/sineout.T91")
             return
         self._prepare_output_operation(
-            lambda: self._start_sine_loopback(freq, amp, dur, io_rate, dac_ch, adc_ch, process_file)
+            lambda: self._start_sine_loopback(freq, amp, dur, io_rate, dac_ch, adc_ch, process_file, coil, wiring)
         )
 
-    def _start_sine_loopback(self, freq, amp, dur, io_rate, dac_ch, adc_ch, process_file) -> None:
+    def _start_sine_loopback(self, freq, amp, dur, io_rate, dac_ch, adc_ch, process_file, coil, wiring) -> None:
         points_per_cycle = io_rate / max(freq, 0.1)
         self._reload_relay_board()
+        if wiring is None or wiring != self._ctrl.board.wiring or wiring != self._wiring:
+            self._log("[ERROR] Relay wiring missing or changed. Check Relay Wiring Setup before running.")
+            return
+        self._combo_sig_coil.setCurrentIndex(self._combo_sig_coil.findData(coil))
         self._ctrl.board.process_file = process_file
 
         # Clear old data
@@ -2344,11 +2477,12 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._worker = SineLoopbackWorker(
             self._ctrl, freq, amp, dur, io_rate, dac_ch, adc_ch,
             history_warning=self.history_warning.emit, firmware_version=self._history_firmware_version,
-            drive_limit_v=min(self._drive_limit_v(), MAX_DRIVE_LIMIT_V), drive_mode=self._drive_mode,
+            drive_limit_v=self._drive_limit_v(), drive_mode=self._drive_mode, active_coil=coil,
         )
         self._worker_thread = QtCore.QThread(self)
         self._worker.moveToThread(self._worker_thread)
         self._worker_thread.started.connect(self._worker.run)
+        self._worker.run_log.connect(self._log)
         self._worker.capture_ready.connect(self._on_capture_ready)
         self._worker.finished.connect(self._on_sig_finished)
         self._worker.failed.connect(self._on_sig_failed)
@@ -2400,12 +2534,27 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
     def _on_sig_finished(self) -> None:
         self._lbl_sig_status.setText("Done.")
         self._log("Dense ADwin capture finished.")
-        self._show_outputs_off()
+        self._show_sig_outputs()
+
+    def _show_sig_outputs(self):
+        if self._worker.held_outputs is None:
+            self._show_outputs_off()
+            return
+        self._manual_diagnostic = self._worker.held_outputs
+        self._manual_dac_voltages.clear()
+        self._set_relay_state(self._worker.relay_readback)
+        self._set_boot_status(f"Board ready · DACs at 0 V · {self._combo_sig_coil.currentText()} held", "warning")
 
     @QtCore.Slot(str)
     def _on_sig_failed(self, msg: str) -> None:
+        if self._worker.stopped_cleanly:
+            self._lbl_sig_status.setText("Stopped.")
+            self._log(msg)
+            self._show_sig_outputs()
+            return
         self._lbl_sig_status.setText("Error.")
         self._log(f"[ERROR] Dense ADwin capture: {msg}")
+        self._set_relay_state(self._worker.cleanup_readback)
         self._show_diagnostic_failure()
 
     def _show_diagnostic_failure(self) -> None:
