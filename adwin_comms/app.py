@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Optional
 
 from PySide6 import QtCore, QtGui, QtWidgets
-import pyqtgraph as pg
+from rapidpy_common.plots import pg
 
 
 # ---------------------------------------------------------------------------
