@@ -1838,7 +1838,15 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         longest = max(self._combo_sig_coil.fontMetrics().horizontalAdvance(
             self._combo_sig_coil.itemText(i)) for i in range(self._combo_sig_coil.count()))
         self._combo_sig_coil.setMinimumWidth(longest + 64)
-        self._combo_sig_coil.view().setMinimumWidth(longest + 48)
+        self._combo_sig_coil.setMinimumHeight(34)
+        coil_list = QtWidgets.QListView()
+        coil_list.setStyleSheet("QListView::item { min-height: 30px; padding: 2px 8px; }")
+        coil_list.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self._combo_sig_coil.setView(coil_list)
+        self._combo_sig_coil.setMaxVisibleItems(self._combo_sig_coil.count())
+        coil_list.setMinimumWidth(longest + 48)
+        # Every choice visible at once: rows plus the popup's padding and border.
+        coil_list.setMinimumHeight(self._combo_sig_coil.count() * 34 + 14)
         self._lbl_sig_word = QtWidgets.QLabel()
         self._lbl_sig_word.setAccessibleName("Expected relay word")
         self._combo_sig_coil.currentIndexChanged.connect(self._update_sig_coil)
