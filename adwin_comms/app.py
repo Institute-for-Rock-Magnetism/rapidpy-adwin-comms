@@ -82,6 +82,7 @@ from rapidpy_common.hardware_safety import HardwareSafetyError, HardwareSafetySt
 
 from rapidpy_common.relay_wiring import ROLE_LABELS, load_relay_wiring, preserve_relay_migration, relay_wiring_path
 from .relay_wizard import RelayWiringSetup
+from rapidpy_common.safety_ui import exec_with_closeout
 
 
 LOOPBACK_WIRING_TEXT = (
@@ -822,6 +823,9 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._ctrl: Optional[AdwinAFController] = None
         self._connect_worker: AdwinConnectWorker | None = None
         self._close_controller: AdwinAFController | None = None
+        self._session_controllers = {}
+        self._relay_setup = None
+        self._verify_after_timeout = False
         self._close_worker: AdwinOutputWorker | None = None
         self._close_timer = QtCore.QTimer(self)
         self._close_timer.setSingleShot(True)
@@ -899,6 +903,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
     def _on_connected(self, ver: int, btl_path: str) -> None:
         worker = self._connect_worker
         self._ctrl = self._close_controller = worker.ctrl
+        self._session_controllers[worker.ctrl.board.board_num] = worker.ctrl
         self._booted = True
         self._refresh_wiring_controls()
         self._history_firmware_version = ver
@@ -918,6 +923,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._ctrl = worker.ctrl
         if worker.needs_close_verification:
             self._close_controller = worker.ctrl
+            self._session_controllers[worker.ctrl.board.board_num] = worker.ctrl
         self._show_recovery_needed(reason.splitlines()[0], action)
 
     def _show_recovery_needed(self, reason: str, action: str = "Recover now") -> None:
@@ -2086,7 +2092,13 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             except OSError as exc:
                 self._log(f"Cannot open Relay Wiring Setup: {exc}")
                 return
-            if setup.exec():
+            self._relay_setup = setup
+            try:
+                accepted = exec_with_closeout(setup, modal=True)
+            finally:
+                self._relay_setup = None
+                self._continue_close()
+            if accepted:
                 self._reload_relay_board()
                 self._log("Station relay wiring confirmed and saved.")
             if setup.outputs_verified_off:
@@ -2734,7 +2746,8 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             self._continue_close()
             return
         if self._has_active_work():
-            self._close_retry_or_exit("The board check or diagnostic is still running. Outputs have not been verified off.")
+            self._close_retry_or_exit("The board check or diagnostic is still running. Outputs have not been verified off.",
+                                      command_pending=self._close_worker is None)
         else:
             self._continue_close()
 
@@ -2754,7 +2767,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             return "retry"
         return None
 
-    def _close_retry_or_exit(self, detail: str) -> None:
+    def _close_retry_or_exit(self, detail: str, *, command_pending=False) -> None:
         self._close_timer.stop()
         self._close_prompt_open = True
         try:
@@ -2763,6 +2776,9 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             self._close_prompt_open = False
         if action == "close":
             self._close_anyway = True
+            # A timed-out command can still finish during the grace period.
+            # In that case perform the normal cutoff before allowing exit.
+            self._verify_after_timeout = command_pending
             self._log("[WARNING] Closing at the operator's request. Outputs were not verified off.")
             if self._has_active_work():
                 self._set_boot_status("Waiting for the board call to finish…", "active")
@@ -2778,12 +2794,32 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             self._close_after_cleanup = self._close_verified = False
             self._update_hw_enabled()
 
+    def _verify_session(self, ctrl, manual):
+        if manual is not None:
+            manual.close()
+        else:
+            recover_af_diagnostic(ctrl)
+        for number, other in self._session_controllers.items():
+            if other.board.board_num != number:
+                raise AdwinError("ADwin board number changed during the session.")
+            if number != ctrl.board.board_num:
+                recover_af_diagnostic(other)
+
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        event.ignore()
+        if self._relay_setup is not None:
+            self._close_after_cleanup = True
+            self._relay_setup.reject()
+            return
         if self._close_prompt_open or (self._close_anyway and self._has_active_work()):
-            event.ignore()
             return
         # Persist the workspace even if board verification must wait.
-        self._save_layout()
+        try:
+            self._save_layout()
+        except Exception as exc:
+            self._log(f"Could not save layout: {exc}")
+        if self._verify_after_timeout:
+            self._verify_after_timeout = self._close_anyway = False
         if not (self._close_verified or self._close_anyway):
             self._close_after_cleanup = True
             if self._worker is not None:
@@ -2793,7 +2829,6 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             if self._connect_worker is not None:
                 self._connect_worker.requestInterruption()
             if self._has_active_work():
-                event.ignore()
                 self._set_boot_status("Waiting for the board call to finish…", "active")
                 self._update_hw_enabled()
                 if not self._close_timer.isActive():
@@ -2802,10 +2837,9 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             manual = self._manual_diagnostic if self._outputs_owned() else None
             ctrl = self._close_controller or (self._ctrl if self._booted or manual is not None else None)
             if ctrl is not None:
-                event.ignore()
                 self._close_controller = ctrl
                 self._set_boot_status("Verifying outputs off before closing…", "active")
-                verify = manual.close if manual is not None else lambda: recover_af_diagnostic(ctrl)
+                verify = lambda: self._verify_session(ctrl, manual)
                 self._close_worker = AdwinOutputWorker(verify, self)
                 self._close_worker.finished.connect(self._on_close_verification_finished)
                 self._close_worker.start()
@@ -2836,4 +2870,4 @@ def main() -> int:
     win = AdwinCommsApp()
     set_app_icon(win, "adwin_icon.png", assets_dir)
     win.show()
-    return app.exec()
+    return exec_with_closeout(win)

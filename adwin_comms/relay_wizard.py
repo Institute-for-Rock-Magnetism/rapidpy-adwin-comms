@@ -232,7 +232,7 @@ class RelayWiringSetup(QtWidgets.QDialog):
                 self._page("Station relay wiring could not be saved.")
                 self._error.setText(str(exc))
                 return
-            self.accept()
+            super(RelayWiringSetup, self).done(QtWidgets.QDialog.DialogCode.Accepted)
 
         self._run(self._verify_off, finish)
 
@@ -271,13 +271,20 @@ class RelayWiringSetup(QtWidgets.QDialog):
             self._page("Relay wiring setup stopped. Cancel to verify outputs off.")
             self._error.setText(str(worker.error))
 
+    def done(self, result):
+        # Direct done()/accept() must not bypass a pending relay step.
+        self.reject()
+
+    def _dismiss(self):
+        super().done(QtWidgets.QDialog.DialogCode.Rejected)
+
     def reject(self):
         if self._worker is not None:
             if self._failure is None:
                 self._cancel_requested = True
             return
         self._cancel_requested = False
-        self._run(self._verify_off, super().reject, self._offer_close_unverified)
+        self._run(self._verify_off, self._dismiss, self._offer_close_unverified)
 
     def _offer_close_unverified(self, error):
         self._page("The tester could not verify that the ADwin outputs are off.")
@@ -288,7 +295,7 @@ class RelayWiringSetup(QtWidgets.QDialog):
     def _close_unverified(self, error):
         if self._log is not None:
             self._log(f"Relay Wiring Setup closed with outputs NOT verified: {error}")
-        super().reject()
+        self._dismiss()
 
     def closeEvent(self, event):
         event.ignore()
