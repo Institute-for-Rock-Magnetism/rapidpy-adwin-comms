@@ -1833,6 +1833,12 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             "A selected coil stays engaged after a clean run or stop. Use Recover Outputs Off to release it. "
             "Full range requires None."
         )
+        # Fit the longest choice in full, in the closed box and its popup list.
+        self._combo_sig_coil.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToContents)
+        longest = max(self._combo_sig_coil.fontMetrics().horizontalAdvance(
+            self._combo_sig_coil.itemText(i)) for i in range(self._combo_sig_coil.count()))
+        self._combo_sig_coil.setMinimumWidth(longest + 64)
+        self._combo_sig_coil.view().setMinimumWidth(longest + 48)
         self._lbl_sig_word = QtWidgets.QLabel()
         self._lbl_sig_word.setAccessibleName("Expected relay word")
         self._combo_sig_coil.currentIndexChanged.connect(self._update_sig_coil)
