@@ -68,6 +68,7 @@ from rapidpy_common.ui import (  # noqa: E402
 )
 from rapidpy_common.widgets import (  # noqa: E402
     ConsolePanel,
+    ContentComboBox,
     GlassBanner,
     PlotReadoutRow,
     SideTabRail,
@@ -1687,7 +1688,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
     def _build_dac_adc_card(self) -> QtWidgets.QFrame:
         frame, layout = self._card("Direct DAC / ADC")
 
-        self._combo_drive_mode = QtWidgets.QComboBox()
+        self._combo_drive_mode = ContentComboBox()
         self._combo_drive_mode.setAccessibleName("Drive limit")
         self._combo_drive_mode.addItems([self._limited_mode_label(), FULL_RANGE_LABEL])
         self._combo_drive_mode.currentIndexChanged.connect(self._drive_mode_changed)
