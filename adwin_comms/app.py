@@ -3107,4 +3107,8 @@ def main() -> int:
     win = AdwinCommsApp()
     set_app_icon(win, "adwin_icon.png", assets_dir)
     win.show()
+    from rapidpy_common.updates import start_module_updates
+    from . import __version__
+
+    start_module_updates(win, "adwin_comms", "RapidPy ADwin Communications Tester", __version__)
     return exec_with_closeout(win)
