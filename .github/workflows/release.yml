@@ -1,0 +1,26 @@
+# Tests, builds and publishes this module when a push raises its version.
+# Add the version to CHANGELOG.md in the same push. Running it by hand only builds.
+# The steps are shared: RAPID/.github/workflows/module-release.yml
+name: Release
+
+'on':
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+    uses: Institute-for-Rock-Magnetism/RAPID/.github/workflows/module-release.yml@main
+    with:
+      module: adwin_comms
+      publish: ${{ github.event_name == 'push' }}
