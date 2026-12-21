@@ -3095,6 +3095,8 @@ def main() -> int:
     from rapidpy_common.af_history import start_history_writer
 
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+    from rapidpy_common import gui_gc
+    gui_gc.install(app)  # worker threads must never free cyclic Qt garbage
     lock = lock_app_instance("adwin_comms")
     if lock is None:
         return 1
