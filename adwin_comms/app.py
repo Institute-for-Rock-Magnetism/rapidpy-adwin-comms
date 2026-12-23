@@ -36,12 +36,15 @@ from rapidpy_common.adwin_af import (  # noqa: E402
     AdwinDenseCaptureResult,
     AdwinDenseCaptureStopped,
     AdwinError,
+    AdwinRampCancelled,
     AdwinRelayInterlockError,
     _find_adwin_btl_folder,
     _find_adwin_dll,
     find_btl_files,
 )
-from rapidpy_common.af_history import run_observed  # noqa: E402
+from rapidpy_common.af_history import coil_calibration, run_observed  # noqa: E402
+from rapidpy_common.af_drive_cap import recent_ratio  # noqa: E402
+from rapidpy_common.af_readback_guard import AfCommissioningSession  # noqa: E402
 from rapidpy_common.af_relay_settings import (  # noqa: E402
     relay_mask_bits, relay_migration_settings,
 )
@@ -85,7 +88,12 @@ from rapidpy_common.hardware_safety import (  # noqa: E402
 
 
 from rapidpy_common.relay_wiring import ROLE_LABELS, load_relay_wiring, preserve_relay_migration, relay_wiring_path
+from .af_ramp_test import (
+    CALIBRATED, SINE, UNCALIBRATED, drive_ceiling, plan_cap, plan_ramp, ramp_capture, ramp_guard, ramp_request, ramp_seconds,
+    ramp_verdict, station_af_settings,
+)
 from .relay_wizard import RelayWiringSetup
+from .run_history import RunHistoryPanel
 from rapidpy_common.safety_ui import exec_with_closeout, lock_app_instance
 
 
@@ -254,6 +262,9 @@ class AdwinCommsConfig:
     sig_amp: float = 1.0
     sig_duration: float = 5.0
     sig_io_rate: float = 1000.0
+    loop_test: str = CALIBRATED
+    ramp_field_mT: float = 5.0
+    ramp_monitor_v: float = 0.1
     layout: dict = field(default_factory=dict)
     amp_connected_max_v: float = DEFAULT_DRIVE_LIMIT_V
     legacy_relay_settings: dict = field(default_factory=dict)
@@ -336,8 +347,24 @@ def _sine_limit(limit_v, coil):
     return min(limit_v, MAX_DRIVE_LIMIT_V if coil == "off" else COIL_LOOPBACK_MAX_V)
 
 
+def station_coil_frequency(coil):
+    """The coil's own frequency from RAPID's AF settings. A coil is never driven at any other."""
+    path = Path(os.environ.get("RAPID_CONFIG") or Path.home() / ".rapid" / "config.json").expanduser()
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))["af_demag"][f"{coil}_frequency_hz"]
+        if isinstance(value, bool) or not math.isfinite(float(value)) or not 1 <= float(value) <= 10000:
+            raise ValueError
+        return float(value)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise AdwinError(f"No {coil} coil frequency is saved. Set it in RAPID main under Settings, AF Demag, "
+                         "then select the coil again.") from exc
+
+
 class SineLoopbackWorker(QtCore.QObject):
     """Runs a board-timed dense sine capture using the legacy ADwin process."""
+
+    title = "Sine loopback"
+    summary = "Done."
 
     capture_ready = QtCore.Signal(object)
     run_log = QtCore.Signal(str)
@@ -398,6 +425,9 @@ class SineLoopbackWorker(QtCore.QObject):
                 raise
             return None
 
+    def _evidence(self, result):
+        return asdict(result) if result is not None else None
+
     def _capture_with_coil(self, request, plan):
         # Keep the original lease and journal pending until Recover, the next
         # diagnostic or closeout. Any exception inside write runs full cutoff.
@@ -419,12 +449,37 @@ class SineLoopbackWorker(QtCore.QObject):
             evidence = wiring.evidence(self.relay_readback)
             if self.relay_readback != expected:
                 raise AdwinError(f"Loopback relay readback 0x{self.relay_readback:02X} differs from 0x{expected:02X}.")
-            return {"capture": asdict(result) if result is not None else None,
-                    "stopped": self._stop, "zero_check": recovery, **evidence}
+            return {"capture": self._evidence(result), "stopped": self._stop, "zero_check": recovery, **evidence}
 
         manual.write(plan, capture_and_verify)
         self.held_outputs = manual
         return result
+
+    def _execute(self):
+        check_drive_limit(self._amp, self._drive_limit_v)
+        if self._active_coil != "off":
+            expected = station_coil_frequency(self._active_coil)
+            if not math.isclose(self._freq, expected, rel_tol=1e-6):
+                raise AdwinError(f"Refused: the {self._active_coil} coil runs only at {expected:g} Hz, "
+                                 f"not {self._freq:g} Hz.")
+        request = AdwinDenseCaptureRequest(
+            sine_freq_hz=self._freq, amplitude_v=self._amp, io_rate_hz=self._io_rate,
+            duration_s=self._duration, dac_chan=self._dac_chan, adc_chan=self._adc_chan,
+            active_coil=self._active_coil,
+        )
+        plan = {"action": "sine_loopback", "request": asdict(request),
+                "drive_limit_v": self._drive_limit_v, "drive_mode": self._drive_mode}
+        if self._active_coil == "off":
+            with af_diagnostic_operation(self._ctrl, plan) as observations:
+                result = self._capture(request)
+                observations.append({"capture": asdict(result) if result is not None else None,
+                                     "stopped": self._stop})
+        else:
+            result = self._capture_with_coil(request, plan)
+        return result
+
+    def _description(self) -> str:
+        return f"amplitude={self._amp:g} V"
 
     @QtCore.Slot()
     def run(self) -> None:
@@ -434,21 +489,7 @@ class SineLoopbackWorker(QtCore.QObject):
                 raise InterruptedError("Loopback cancelled before output initialization.")
             if self._active_coil != "off" and self._drive_mode != LIMITED_MODE:
                 raise AdwinError("Coil selection requires Amplifier connected mode.")
-            check_drive_limit(self._amp, self._drive_limit_v)
-            request = AdwinDenseCaptureRequest(
-                sine_freq_hz=self._freq, amplitude_v=self._amp, io_rate_hz=self._io_rate,
-                duration_s=self._duration, dac_chan=self._dac_chan, adc_chan=self._adc_chan,
-                active_coil=self._active_coil,
-            )
-            plan = {"action": "sine_loopback", "request": asdict(request),
-                    "drive_limit_v": self._drive_limit_v, "drive_mode": self._drive_mode}
-            if self._active_coil == "off":
-                with af_diagnostic_operation(self._ctrl, plan) as observations:
-                    result = self._capture(request)
-                    observations.append({"capture": asdict(result) if result is not None else None,
-                                         "stopped": self._stop})
-            else:
-                result = self._capture_with_coil(request, plan)
+            result = self._execute()
             if self._stop:
                 self.stopped_cleanly = True
                 self.failed.emit("Loopback stopped; output cleanup verified.")
@@ -466,10 +507,64 @@ class SineLoopbackWorker(QtCore.QObject):
             def describe(word):
                 return f"0x{word:02X}" if type(word) is int else "unverified"
 
-            self.run_log.emit(f"Sine loopback coil={self._active_coil} written={describe(self._verified_word)} "
+            self.run_log.emit(f"{self.title} coil={self._active_coil} written={describe(self._verified_word)} "
                               f"readback={describe(self.relay_readback)} "
-                              f"mode={self._drive_mode} amplitude={self._amp:g} V")
+                              f"mode={self._drive_mode} {self._description()}")
             self.settled.emit()
+
+
+class AfRampWorker(SineLoopbackWorker):
+    """Runs one VB6-style AF ramp: up until the monitor reaches its target, hold, then down to zero."""
+
+    title = "AF ramp"
+
+    def __init__(self, ctrl, kind, plan, cap, cfg, session, *, drive_limit_v, **options):
+        super().__init__(ctrl, plan.frequency_hz, plan.ramp_peak_v, ramp_seconds(plan), plan.io_rate_hz,
+                         ctrl.board.ramp_dac_chan, ctrl.board.monitor_adc_chan, active_coil=plan.coil,
+                         drive_limit_v=drive_limit_v, **options)
+        self._kind, self._ramp, self._cap, self._cfg, self._session = kind, plan, cap, cfg, session
+        self._drive_limit_v = drive_ceiling(plan.coil, drive_limit_v, cfg)
+        self._result = None
+
+    def _capture(self, request):
+        waveform = []
+        cfg, coil = self._cfg, self._ramp.coil
+        try:
+            self._result = run_observed(
+                self._ctrl, self._ctrl.run_ramp, request, source="adwin_comms", operation=f"af_ramp_{self._kind}",
+                warning=self._history_warning, firmware_version=self._firmware_version,
+                calibration=lambda: (coil_calibration(cfg.calibration_source, getattr(cfg, f"{coil}_calibration"))
+                                     if getattr(cfg, f"{coil}_calibrated") else None),
+                commanded_peak_mT=self._ramp.field_mT if self._kind == CALIBRATED else None,
+                capture_waveform=True, on_waveform=lambda *samples: waveform.extend(samples),
+                capture_monitor_peak=True, should_cancel=lambda: self._stop,
+                guard=ramp_guard(self._ctrl.board, self._ramp, self._drive_limit_v, self._cap.cap_v, self._session))
+        except AdwinRampCancelled:
+            if self._ctrl.get_digout() != _coil_word(self._ctrl.board.output_wiring, coil):
+                raise  # stopped before the coil was selected
+            return None
+        self._verified_word = _coil_word(self._ctrl.board.output_wiring, coil)
+        self.reached, self.summary = ramp_verdict(self._ramp, self._result, self._cap, cfg)
+        if not waveform:
+            raise AdwinError("The ramp finished but its waveform could not be read.")
+        return ramp_capture(waveform[0], waveform[1], self._result)
+
+    def _evidence(self, result):
+        # The waveform is saved in the AF history. Keep the safety record small.
+        return asdict(self._result) if result is not None else None
+
+    def _execute(self):
+        expected = station_coil_frequency(self._ramp.coil)
+        if not math.isclose(self._ramp.frequency_hz, expected, rel_tol=1e-6):
+            raise AdwinError(f"Refused: the {self._ramp.coil} coil runs only at {expected:g} Hz.")
+        request = ramp_request(self._ramp)
+        return self._capture_with_coil(request, {
+            "action": f"af_ramp_{self._kind}", "request": asdict(request), "field_mT": self._ramp.field_mT,
+            "drive_limit_v": self._drive_limit_v, "run_cap": asdict(self._cap), "drive_mode": self._drive_mode})
+
+    def _description(self):
+        return (f"{self._kind} target={self._ramp.monitor_peak_v:.4g} V ({self._ramp.field_mT:.3g} mT) "
+                f"drive cap={self._cap.cap_v:.4g} V")
 
 
 # ---------------------------------------------------------------------------
@@ -959,6 +1054,8 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
 
         self._capture: AdwinDenseCaptureResult | None = None
         self._cursor_time: float | None = None
+        self._coil_ratios: dict[tuple[str, float], float | None] = {}
+        self._ramp_session = AfCommissioningSession(self.history_warning.emit)
 
         self._build_ui()
         self._wiring_watcher = QtCore.QFileSystemWatcher(self)
@@ -1200,6 +1297,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         if full_range:
             self._combo_sig_coil.setCurrentIndex(0)
         self._update_sig_coil()
+        self._update_test_type()
         self._lbl_dac_range.setText(f"±{limit_v:g} V")
         set_status_chip(self._lbl_drive_mode, FULL_RANGE_LABEL if full_range else self._limited_mode_label(),
                         "warning" if full_range else "ready")
@@ -1792,7 +1890,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
 
     # ── Signal generation card ───────────────────────────────────────────────
     def _build_siggen_card(self) -> QtWidgets.QFrame:
-        frame, layout = self._card("Sine Loopback Test")
+        frame, layout = self._card("Loopback Test")
 
         warn = QtWidgets.QLabel(
             "⚠  " + FULL_RANGE_WIRING + " Hover for the wiring diagram."
@@ -1802,6 +1900,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         warn.setAccessibleName("Sine loopback safety warning")
         set_status_chip(warn, warn.text(), "warning")
         layout.addWidget(warn)
+        self._lbl_sine_warning = warn
 
         # Waveform parameters above channels + run control
         content_row = QtWidgets.QVBoxLayout()
@@ -1815,15 +1914,45 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         left_form.setLabelAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
         left_form.setFieldGrowthPolicy(QtWidgets.QFormLayout.ExpandingFieldsGrow)
 
+        self._sig_form = left_form
+        self._combo_test = ContentComboBox()
+        self._combo_test.setAccessibleName("Loopback test type")
+        self._combo_test.addItem("AF ramp, calibrated (peak field)", CALIBRATED)
+        self._combo_test.addItem("AF ramp, uncalibrated (peak ADC voltage)", UNCALIBRATED)
+        self._combo_test.addItem("Constant sine", SINE)
+        self._combo_test.setCurrentIndex(max(0, self._combo_test.findData(self._cfg.loop_test)))
+        left_form.addRow("Test:", self._combo_test)
+
+        self._spin_ramp_field = QtWidgets.QDoubleSpinBox()
+        self._spin_ramp_field.setRange(0.1, 1000.0)
+        self._spin_ramp_field.setDecimals(2)
+        self._spin_ramp_field.setValue(self._cfg.ramp_field_mT)
+        self._spin_ramp_field.setSuffix(" mT")
+        self._spin_ramp_field.setAccessibleName("Peak AF field in millitesla")
+        left_form.addRow("Peak field:", self._spin_ramp_field)
+
+        self._spin_ramp_monitor = QtWidgets.QDoubleSpinBox()
+        self._spin_ramp_monitor.setRange(0.005, 10.0)
+        self._spin_ramp_monitor.setDecimals(3)
+        self._spin_ramp_monitor.setSingleStep(0.05)
+        self._spin_ramp_monitor.setValue(self._cfg.ramp_monitor_v)
+        self._spin_ramp_monitor.setSuffix(" V")
+        self._spin_ramp_monitor.setAccessibleName("Peak ADC voltage in volts")
+        left_form.addRow("Peak ADC voltage:", self._spin_ramp_monitor)
+
         self._spin_freq = QtWidgets.QDoubleSpinBox()
         self._spin_freq.setRange(0.1, 10000.0)
-        self._spin_freq.setDecimals(1)
+        self._spin_freq.setDecimals(4)
         self._spin_freq.setSingleStep(0.5)
         self._spin_freq.setValue(self._cfg.sig_freq)
+        self._free_freq = None  # the operator's own frequency, kept while a coil sets it
         self._spin_freq.setSuffix(" Hz")
         self._spin_freq.setMinimumWidth(108)
         self._spin_freq.setAccessibleName("Sine loopback frequency in hertz, 0.1 to 10000")
-        left_form.addRow("Frequency:", self._spin_freq)
+        self._lbl_sig_freq = QtWidgets.QLabel()
+        self._lbl_sig_freq.setObjectName("hint")
+        self._lbl_sig_freq.setAccessibleName("Where the loopback frequency comes from")
+        left_form.addRow("Frequency:", self._row(self._spin_freq, self._lbl_sig_freq))
 
         self._spin_amp = DriveVoltageSpinBox()
         self._spin_amp.setRange(0.001, 9.999)
@@ -1882,13 +2011,22 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         left_form.addRow("Coil:", self._row(self._combo_sig_coil, self._lbl_sig_word))
 
         content_row.addLayout(left_form)
+        self._lbl_ramp_plan = QtWidgets.QLabel()
+        self._lbl_ramp_plan.setWordWrap(True)
+        self._lbl_ramp_plan.setAccessibleName("What this AF ramp will do")
+        content_row.addWidget(self._lbl_ramp_plan)
+        for spin in (self._spin_ramp_field, self._spin_ramp_monitor):
+            spin.valueChanged.connect(self._update_ramp_plan)
+        self._combo_test.currentIndexChanged.connect(self._update_test_type)
 
         # ── Channels, sampling readout, run control & status ────────
         right_vlay = QtWidgets.QVBoxLayout()
         right_vlay.setSpacing(5)
         right_vlay.setContentsMargins(0, 0, 0, 0)
 
-        ch_row = QtWidgets.QHBoxLayout()
+        self._sine_channels = QtWidgets.QWidget()
+        ch_row = QtWidgets.QHBoxLayout(self._sine_channels)
+        ch_row.setContentsMargins(0, 0, 0, 0)
         ch_row.setSpacing(5)
         lbl_dac_s = QtWidgets.QLabel("DAC Ch:")
         lbl_dac_s.setObjectName("fieldLabel")
@@ -1912,7 +2050,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         lbl_adc_s.setBuddy(self._spin_adc_sig)
         ch_row.addWidget(self._spin_adc_sig)
         ch_row.addStretch(1)
-        right_vlay.addLayout(ch_row)
+        right_vlay.addWidget(self._sine_channels)
 
         self._lbl_sig_hint = QtWidgets.QLabel()
         self._lbl_sig_hint.setWordWrap(True)
@@ -1943,6 +2081,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
 
         content_row.addLayout(right_vlay)
         layout.addLayout(content_row)
+        self._update_test_type()
 
         return frame
 
@@ -2007,6 +2146,11 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         selftest_lay.addWidget(self._selftest_list, 1)
         self._diag_tabs.addTab(selftest_tab, "Hardware Self-Test Results")
 
+        # Tab 2: past loopback runs
+        self._run_history = RunHistoryPanel()
+        self._run_history.opened.connect(self._show_saved_run)
+        self._diag_tabs.addTab(self._run_history, "Run History")
+
         layout.addWidget(self._diag_tabs, 1)
         return frame
 
@@ -2069,10 +2213,13 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         style_glass_plot(self._plot)
         self._plot.setLabel("bottom", "Time", units="s", color=GLASS.ink)
         self._plot.setLabel("left", "Voltage", units="V", color=GLASS.ink)
-        self._plot.addLegend(offset=(10, 10), labelTextColor=GLASS.ink,
+        # On screen the switches above the plot are the legend, so nothing covers
+        # the curves. Saved images still need this one.
+        self._legend = self._plot.addLegend(offset=(10, 10), labelTextColor=GLASS.ink,
                              brush=pg.mkBrush(255, 252, 248, 235), pen=pg.mkPen(122, 2, 25, 45))
         self._curve_dac = waveform_curve(self._plot, pen=pg.mkPen(GLASS.maroon), name="DAC out (V)")
         self._curve_adc = waveform_curve(self._plot, pen=pg.mkPen(GLASS.teal), name="ADC in (V)")
+        self._legend.hide()
         self._dense_plot = DensePlot(self._plot, reset=self._fit_loopback_plot)
         self._dense_plot.loaded.connect(self._on_plot_loaded)
         self._dense_plot.failed.connect(self._on_plot_failed)
@@ -2114,6 +2261,30 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         readout = PlotReadoutRow("Hover over the waveform to read time, drive and ADC voltage.")
         self._plot_readout = readout.label
 
+        curves = QtWidgets.QHBoxLayout()
+        curves.setSpacing(14)
+        self._curve_switches = []
+        for index, (text, color) in enumerate((("DAC out (V)", GLASS.maroon), ("ADC in (V)", GLASS.teal))):
+            swatch = QtGui.QPixmap(18, 10)
+            swatch.fill(QtCore.Qt.GlobalColor.transparent)
+            painter = QtGui.QPainter(swatch)
+            painter.fillRect(0, 3, 18, 4, QtGui.QColor(color))
+            painter.end()
+            switch = QtWidgets.QCheckBox(text)
+            switch.setIcon(QtGui.QIcon(swatch))
+            switch.setIconSize(swatch.size())
+            switch.setChecked(True)
+            switch.setToolTip("Show or hide this curve. The voltage range fits the curves shown.")
+            switch.setAccessibleName(f"Show {text} curve")
+            switch.toggled.connect(lambda shown, i=index: self._show_curve(i, shown))
+            curves.addWidget(switch)
+            self._curve_switches.append(switch)
+        self._lbl_shown_run = QtWidgets.QLabel()
+        self._lbl_shown_run.setObjectName("hint")
+        self._lbl_shown_run.setAccessibleName("Which run the plot shows")
+        curves.addWidget(self._lbl_shown_run)
+        curves.addStretch(1)
+        plot_frame_lay.addLayout(curves)
         plot_frame_lay.addWidget(self._plot, 1)
         help_lbl = QtWidgets.QLabel(WAVEFORM_HINT)
         help_lbl.setObjectName("hint")
@@ -2294,6 +2465,60 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         for bit in range(len(self._relay_btns)):
             self._update_relay_button(bit)
 
+    def _test_type(self) -> str:
+        # Full range is for the jumpered board, so it has no coil to ramp.
+        return SINE if self._drive_mode == FULL_RANGE_MODE else self._combo_test.currentData()
+
+    def _update_test_type(self, *_) -> None:
+        kind = self._test_type()
+        sine = kind == SINE
+        self._combo_test.setEnabled(self._drive_mode != FULL_RANGE_MODE)
+        self._combo_test.setToolTip(
+            "The AF ramps rise until the ADC reaches its target, hold briefly and fall to zero, as in VB6. "
+            "They use the coil's calibration, frequency and ramp speeds from RAPID main."
+            if self._combo_test.isEnabled() else "Full range runs the constant sine only.")
+        for widget, shown in ((self._spin_ramp_field, kind == CALIBRATED), (self._spin_ramp_monitor, kind == UNCALIBRATED),
+                              (self._spin_amp, sine), (self._spin_dur, sine), (self._spin_iorate, sine)):
+            self._sig_form.setRowVisible(widget, shown)
+        for widget in (self._lbl_sine_warning, self._sine_channels, self._lbl_sig_hint):
+            widget.setVisible(sine)
+        self._lbl_ramp_plan.setVisible(not sine)
+        self._btn_run_sig.setText("▶  Run Sine Loopback" if sine else "▶  Run AF Ramp")
+        self._btn_run_sig.setAccessibleName("Run ADwin sine loopback capture" if sine else "Run AF ramp")
+        self._btn_run_sig.setToolTip(loopback_wiring_tooltip(
+            "Board-timed sine on the DAC, captured on the ADC.\n"
+            "With the loopback jumpers fitted the ADC should follow the drive (gain ≈ 1)."
+        ) if sine else "Ramps the selected coil up, holds, and ramps down. The DAC and ADC are both captured.")
+        self._update_ramp_plan()
+
+    def _plan_ramp(self, coil: str):
+        """(settings, plan, cap) for the ramp on screen. Raises AdwinError with the reason it cannot run."""
+        kind = self._test_type()
+        spin = self._spin_ramp_field if kind == CALIBRATED else self._spin_ramp_monitor
+        cfg = station_af_settings()
+        limit_v = self._drive_limit_v()
+        plan = plan_ramp(kind, spin.value(), coil, limit_v, cfg)
+        key = coil, plan.frequency_hz
+        if key not in self._coil_ratios:
+            self._coil_ratios[key] = recent_ratio(*key)
+        return cfg, plan, plan_cap(plan, limit_v, cfg, self._coil_ratios[key])
+
+    def _update_ramp_plan(self, *_) -> None:
+        if self._test_type() == SINE:
+            return
+        coil = self._combo_sig_coil.currentData()
+        try:
+            cfg, plan, cap = self._plan_ramp(coil)
+        except AdwinError as exc:
+            self._lbl_ramp_plan.setText(str(exc))
+            return
+        field = f" ({plan.field_mT:.3g} mT)" if plan.field_mT else ""
+        self._lbl_ramp_plan.setText(
+            f"Ramps up until the ADC reads {plan.monitor_peak_v:.3f} V{field}, holds {plan.hold_ms} ms, then ramps down. "
+            + (f"It should need about {cap.expected_v:.2f} V of drive and stops at {cap.cap_v:.2f} V. " if cap.measured else
+               f"No good run is saved for this coil yet, so the drive stops at {cap.cap_v:.2f} V. Run Constant sine first. ")
+            + f"About {ramp_seconds(plan):.1f} s.")
+
     def _update_sig_hint(self) -> None:
         freq = max(self._spin_freq.value(), 0.1)
         io_rate = max(self._spin_iorate.value(), 1.0)
@@ -2404,6 +2629,33 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         limit = _sine_limit(self._drive_limit_v(), coil)
         self._spin_amp.set_drive_range(0.001, limit)
         self._spin_amp.setToolTip(f"Maximum sine amplitude {limit:g} V. Coil ramp limits also apply.")
+        self._couple_frequency(coil)
+        self._update_ramp_plan()
+
+    def _couple_frequency(self, coil):
+        """A selected coil sets the frequency. Returns why it cannot run, or an empty string."""
+        self._spin_freq.setEnabled(coil == "off")
+        if coil == "off":
+            if self._free_freq is not None:
+                self._spin_freq.setValue(self._free_freq)
+                self._free_freq = None
+            self._lbl_sig_freq.clear()
+            return ""
+        if self._free_freq is None:
+            self._free_freq = self._spin_freq.value()
+        try:
+            frequency = station_coil_frequency(coil)
+        except AdwinError as exc:
+            self._lbl_sig_freq.setText("Not set in RAPID")
+            self._spin_freq.setToolTip(str(exc))
+            return str(exc)
+        self._spin_freq.setValue(frequency)
+        self._spin_freq.setToolTip(f"Set by the {coil} coil, from RAPID's AF settings.")
+        self._lbl_sig_freq.setText("Set by the coil")
+        if self._spin_iorate.value() < 20 * frequency:
+            # Too few points per cycle would not draw the sine properly.
+            self._spin_iorate.setValue(min(self._spin_iorate.maximum(), math.ceil(40 * frequency / 100) * 100))
+        return ""
 
     def _show_outputs_off(self, recovered_at: str = "") -> None:
         self._manual_dac_voltages.clear()
@@ -2485,6 +2737,15 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         # Snapshot the operator's choice and wiring before that async step.
         coil = self._combo_sig_coil.currentData()
         wiring = self._wiring
+        problem = self._couple_frequency(coil)
+        if problem:
+            self._lbl_sig_status.setText(problem)
+            self._log(f"[ERROR] {problem}")
+            return
+        kind = self._test_type()
+        if kind != SINE:
+            self._run_ramp(kind, coil, wiring)
+            return
         freq = self._spin_freq.value()
         try:
             amp = self._spin_amp.requested_voltage(_sine_limit(self._drive_limit_v(), coil))
@@ -2505,23 +2766,70 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             lambda: self._start_sine_loopback(freq, amp, dur, io_rate, dac_ch, adc_ch, process_file, coil, wiring)
         )
 
-    def _start_sine_loopback(self, freq, amp, dur, io_rate, dac_ch, adc_ch, process_file, coil, wiring) -> None:
-        points_per_cycle = io_rate / max(freq, 0.1)
+    def _run_ramp(self, kind, coil, wiring) -> None:
+        try:
+            self._coil_ratios.clear()  # use the latest saved runs
+            cfg, plan, cap = self._plan_ramp(coil)
+        except AdwinError as exc:
+            self._lbl_sig_status.setText(str(exc))
+            self._log(f"[WARNING] {exc}")
+            return
+        process_file = _default_process_file()
+        if not process_file:
+            self._lbl_sig_status.setText("Process file missing.")
+            self._log("[ERROR] ADwin process file not found: VB6/ADwin/sineout.T91")
+            return
+        self.statusBar().clearMessage()
+        limit_v = self._drive_limit_v()
+        self._ramp_session.acknowledge()  # the tester's own drive limit bounds every ramp
+
+        def start():
+            if self._begin_loopback(process_file, coil, wiring):
+                self._start_loopback_worker(
+                    AfRampWorker(self._ctrl, kind, plan, cap, cfg, self._ramp_session, drive_limit_v=limit_v,
+                                 drive_mode=self._drive_mode, history_warning=self.history_warning.emit,
+                                 firmware_version=self._history_firmware_version),
+                    f"Ramping the {coil} coil to {plan.monitor_peak_v:.3f} V on the ADC…",
+                    f"AF ramp started: {kind} {coil} {plan.frequency_hz:g} Hz, ADC target {plan.monitor_peak_v:.4g} V "
+                    f"({plan.field_mT:.3g} mT), drive cap {cap.cap_v:.4g} V", "AF ramp running…")
+
+        self._prepare_output_operation(start)
+
+    def _begin_loopback(self, process_file, coil, wiring) -> bool:
         self._reload_relay_board()
         if wiring is None or wiring != self._ctrl.board.wiring or wiring != self._wiring:
             self._log("[ERROR] Relay wiring missing or changed. Check Relay Wiring Setup before running.")
-            return
+            return False
         self._combo_sig_coil.setCurrentIndex(self._combo_sig_coil.findData(coil))
+        self._couple_frequency(coil)
         self._ctrl.board.process_file = process_file
 
         # Clear old data
+        self._run_history.cancel_open()
         self._clear_plot()
+        return True
 
-        self._worker = SineLoopbackWorker(
+    def _start_sine_loopback(self, freq, amp, dur, io_rate, dac_ch, adc_ch, process_file, coil, wiring) -> None:
+        points_per_cycle = io_rate / max(freq, 0.1)
+        if not self._begin_loopback(process_file, coil, wiring):
+            return
+        worker = SineLoopbackWorker(
             self._ctrl, freq, amp, dur, io_rate, dac_ch, adc_ch,
             history_warning=self.history_warning.emit, firmware_version=self._history_firmware_version,
             drive_limit_v=self._drive_limit_v(), drive_mode=self._drive_mode, active_coil=coil,
         )
+        if points_per_cycle < 20:
+            self._log(
+                f"[WARNING] Dense capture sampling is sparse: {points_per_cycle:.1f} samples/cycle. "
+                "The plot will look jagged. Increase IO Rate or lower Frequency."
+            )
+        self._start_loopback_worker(
+            worker, f"Running on ADwin…  {freq:.1f} Hz, {amp:.3f} V, {dur:.1f} s, {points_per_cycle:.1f} samples/cycle",
+            f"Dense ADwin capture started: freq={freq}Hz amp={amp}V dur={dur}s "
+            f"DAC→ch{dac_ch} ADC←ch{adc_ch} ({points_per_cycle:.1f} samples/cycle)", "Sine loopback running…")
+
+    def _start_loopback_worker(self, worker, status, log, board_status) -> None:
+        self._worker = worker
         self._worker_thread = QtCore.QThread(self)
         self._worker.moveToThread(self._worker_thread)
         self._worker_thread.started.connect(self._worker.run)
@@ -2534,20 +2842,10 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
 
         self._btn_run_sig.setEnabled(False)
         self._btn_stop_sig.setEnabled(True)
-        self._lbl_sig_status.setText(
-            f"Running on ADwin…  {freq:.1f} Hz, {amp:.3f} V, {dur:.1f} s, {points_per_cycle:.1f} samples/cycle"
-        )
-        if points_per_cycle < 20:
-            self._log(
-                f"[WARNING] Dense capture sampling is sparse: {points_per_cycle:.1f} samples/cycle. "
-                "The plot will look jagged. Increase IO Rate or lower Frequency."
-            )
-        self._log(
-            f"Dense ADwin capture started: freq={freq}Hz amp={amp}V dur={dur}s "
-            f"DAC→ch{dac_ch} ADC←ch{adc_ch} ({points_per_cycle:.1f} samples/cycle)"
-        )
+        self._lbl_sig_status.setText(status)
+        self._log(log)
         self._worker_thread.start()
-        self._set_boot_status("Sine loopback running…", "active")
+        self._set_boot_status(board_status, "active")
         self._update_hw_enabled()
 
     def _stop_sig(self) -> None:
@@ -2560,23 +2858,31 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         capture = result if isinstance(result, AdwinDenseCaptureResult) else None
         if capture is None:
             return
-        self._clear_plot()
-        self._capture = capture
-        self._dense_plot.load_capture(capture.time_s, (
-            (self._curve_dac, capture.dac_v), (self._curve_adc, capture.adc_v),
-        ))
-        if len(capture.time_s):
-            self._plot_readout.setText("Preparing waveform…")
+        self._show_capture(capture, "Latest run")
         self._log(
             "Dense ADwin capture received: "
             f"{len(capture.time_s)} points, dt={capture.timestep_s * 1000.0:.3f} ms, "
             f"{capture.points_per_period:.1f} samples/cycle"
         )
 
+    def _show_saved_run(self, capture, label: str) -> None:
+        if self._worker is None:  # a run in progress keeps the plot
+            self._show_capture(capture, f"Saved run · {label}")
+
+    def _show_capture(self, capture, label: str) -> None:
+        self._clear_plot()
+        self._capture = capture
+        self._lbl_shown_run.setText(label)
+        self._dense_plot.load_capture(capture.time_s, (
+            (self._curve_dac, capture.dac_v), (self._curve_adc, capture.adc_v),
+        ))
+        if len(capture.time_s):
+            self._plot_readout.setText("Preparing waveform…")
+
     @QtCore.Slot()
     def _on_sig_finished(self) -> None:
-        self._lbl_sig_status.setText("Done.")
-        self._log("Dense ADwin capture finished.")
+        self._lbl_sig_status.setText(self._worker.summary)
+        self._log("Dense ADwin capture finished." if self._worker.summary == "Done." else self._worker.summary)
         self._show_sig_outputs()
 
     def _show_sig_outputs(self):
@@ -2595,8 +2901,8 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             self._log(msg)
             self._show_sig_outputs()
             return
-        self._lbl_sig_status.setText("Error.")
-        self._log(f"[ERROR] Dense ADwin capture: {msg}")
+        self._lbl_sig_status.setText(f"Error. {msg}")
+        self._log(f"[ERROR] {self._worker.title}: {msg}")
         self._set_relay_state(self._worker.cleanup_readback)
         self._show_diagnostic_failure()
 
@@ -2620,6 +2926,9 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._worker = None
         self._btn_stop_sig.setEnabled(False)
         self._update_hw_enabled()
+        if self._run_history.isVisible():
+            # The run is saved in the background just after it ends.
+            QtCore.QTimer.singleShot(2000, self._run_history.refresh)
         self._continue_close()
 
     # -----------------------------------------------------------------------
@@ -2714,6 +3023,7 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
 
     def _clear_plot(self) -> None:
         self._capture = None
+        self._lbl_shown_run.clear()
         self._cursor_time = None
         self._dense_plot.clear()
         self._overview_region.hide()
@@ -2724,6 +3034,10 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         self._btn_periods.setEnabled(False)
         self._plot_readout.setText("Hover over the waveform to read time, drive and ADC voltage.")
         self._reset_plot_view()
+
+    def _show_curve(self, index: int, shown: bool) -> None:
+        self._dense_plot.set_visible((self._curve_dac, self._curve_adc)[index], shown)
+        self._overview_curves[index].setVisible(shown)
 
     def _fit_loopback_plot(self) -> None:
         if self._dense_plot.series:
@@ -2825,7 +3139,11 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
             return
 
         self._dense_plot.redraw()
-        pixmap = self._plot.grab()
+        self._legend.show()
+        try:
+            pixmap = self._plot.grab()
+        finally:
+            self._legend.hide()
         if not pixmap.save(path):
             self._log(f"[ERROR] Failed to save plot image: {path}")
             return
@@ -2893,8 +3211,11 @@ class AdwinCommsApp(QtWidgets.QMainWindow):
         c.adc_chan_direct = self._spin_adc_direct.value()
         c.dac_chan_sig = self._spin_dac_sig.value()
         c.adc_chan_sig = self._spin_adc_sig.value()
-        c.sig_freq = self._spin_freq.value()
+        c.sig_freq = self._spin_freq.value() if self._free_freq is None else self._free_freq
         c.sig_amp = self._spin_amp.value()
+        c.loop_test = self._combo_test.currentData()
+        c.ramp_field_mT = self._spin_ramp_field.value()
+        c.ramp_monitor_v = self._spin_ramp_monitor.value()
         c.sig_duration = self._spin_dur.value()
         c.sig_io_rate = self._spin_iorate.value()
 

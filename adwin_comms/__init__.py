@@ -1,3 +1,3 @@
 # ADwin Communications Tester — PySide6 entry-level hardware test module.
 
-__version__ = "4.1.2"  # ADwin Communications Tester's own release track
+__version__ = "4.1.3"  # ADwin Communications Tester's own release track

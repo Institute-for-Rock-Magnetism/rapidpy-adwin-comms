@@ -499,7 +499,20 @@ class RelayWiringSetup(QtWidgets.QDialog):
             self._button("Select Transverse AF", lambda: self._select(wiring, "transverse", name))
             return
         checks = tuple((bit, role) for bit, role in enumerate(wiring.roles) if role in {"irm", "unused"})
-        self._run(lambda: self._word(0), lambda: self._verify_individual_outputs(wiring, name, checks))
+        self._run(lambda: self._word(0), lambda: self._verify_released(wiring, name, checks))
+
+    def _verify_released(self, wiring, name, checks):
+        # Coil selection can look right with the wrong polarity, because both coil
+        # lines simply trade places. Only the off word tells the two apart.
+        self._page("All relays are now switched off. Is every coil disconnected at the relay box?")
+        self._button("Yes, all disconnected", lambda: self._verify_individual_outputs(wiring, name, checks))
+        self._button("No, something is still connected", lambda: self._run(self._verify_off, self._wrong_polarity))
+
+    def _wrong_polarity(self):
+        self._prerequisites()
+        self._error.setText("The off signal leaves relays connected, so nothing was saved. Those relays connect when "
+                            "their signal is LOW. Use Raw relay test to find each one, set it to Engaged when LOW, "
+                            "check its role, then save.")
 
     def _verify_individual_outputs(self, wiring, name, remaining):
         if not remaining:
